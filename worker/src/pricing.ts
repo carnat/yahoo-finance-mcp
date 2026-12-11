@@ -2295,7 +2295,8 @@ export async function getPositionScoreInputs(ticker: string | string[]): Promise
       ? String(priceRaw.reason instanceof Error ? priceRaw.reason.message : priceRaw.reason)
       : typeof price.message === "string" ? price.message : Object.keys(price).length === 0 ? priceRaw.value : "";
     if (failedComponents.length === Object.keys(componentPayloads).length && snapshotTickerNotFound(priceFailure)) {
-      return JSON.stringify({ error: true, code: "TICKER_NOT_FOUND", message: SNAPSHOT_NOT_FOUND_MESSAGE, retryable: false });
+      // Thrown, as get_market_snapshot's is, so the envelope says retryable false (a JSON error drops the flag).
+      throw new Error(`${SNAPSHOT_TICKER_NOT_FOUND}: no data found for ticker ${ticker}`);
     }
     const degraded = failedComponents.length > 0 || limitedComponents.length > 0;
     // The components' notices (3.1.0) reach this tool's meta.warnings, once each.
@@ -2320,6 +2321,7 @@ export async function getPositionScoreInputs(ticker: string | string[]): Promise
       recommendedNextAction: degraded ? "RETRY" : "NONE",
     }, notices));
   } catch (e) {
+    if (e instanceof Error && e.message.startsWith(SNAPSHOT_TICKER_NOT_FOUND)) throw e;
     return JSON.stringify({ error: true, message: `${e instanceof Error ? e.message : String(e)}`, ticker });
   }
 }

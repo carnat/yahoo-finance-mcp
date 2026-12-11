@@ -115,13 +115,13 @@ def _py_position(ticker: str):
     return run
 
 
-# Before 4.0.2: ok true, PARTIAL, all six components FAILED, RETRY. Now the failure carries no retryable flag (not RETRY).
+# Before 4.0.2: ok true, PARTIAL, all six components FAILED, RETRY. Now TICKER_NOT_FOUND, retryable false, as get_market_snapshot.
 CASES.append(Case(
     name="audit402.position_signals.unknown_ticker_is_ticker_not_found", ids=["F70"], py=_py_position("ZZZZQQ"),
     ts={"js": 'm.response.setWorkerEnv({}); return (await m.tools.callToolResult("analyze_position_signals", {ticker: "ZZZZQQ"})).value;',
         "isolate": True},
     routes=_NOT_FOUND_ROUTES, select=_snapshot_view,
-    expect={"ok": False, "code": "TICKER_NOT_FOUND", "message": "No provider data was found for the requested ticker.", "retryable": None}))
+    expect={"ok": False, "code": "TICKER_NOT_FOUND", "message": "No provider data was found for the requested ticker.", "retryable": False}))
 
 
 # ── F74: an up-front buyback payment already made is reported, not committed ──────────────────────────────────
