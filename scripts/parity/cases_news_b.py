@@ -1032,12 +1032,14 @@ CASES += [
                 "warnings": [["PUBLISHED_AT_ESTIMATED", "acceptedAt unavailable for 8-K; filingDate used."]], "status": None,
                 "sourcesUsed": ["sec"]}),
     # Card 195 edge: no CIK -> SEC not used. Since 4.0.2 (F90) it is reported not eligible, as the news tools report it, not as
-    # an unavailable source.
+    # an unavailable source. The SEC index is read and lacks the ticker (an empty index counts as unread in Python and as
+    # read in the Worker, an edge this release leaves as it was).
     _scenario(
         "news.sec.unknown_ticker_reports_sec_not_eligible", ["BR-NWS-195", "F90"],
         lambda: server.get_sec_recent_events("ACME", ["8-K"], 90, 20),
         'm.yahooFinance.getSecRecentEvents("ACME", ["8-K"], 90, 20)',
-        submissions=(None, None), routes={SEC_TICKERS_URL: {"json": {}}}, select=_sec_view,
+        submissions=(None, None), routes={SEC_TICKERS_URL: {"json": {"0": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple Inc."}}}},
+        select=_sec_view,
         expect={"items": [], "warnings": [["SOURCE_NOT_ELIGIBLE", "SEC has no filings for ACME (no SEC CIK)."]],
                 "status": "SOURCE_LIMITED_NOT_FOUND", "sourcesUsed": []}),
     # Card 237: blank filing types are INPUT_VALIDATION_ERROR and an empty list means the default three forms, in both runtimes (the

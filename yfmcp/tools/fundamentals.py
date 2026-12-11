@@ -53,8 +53,10 @@ from yfmcp.schemas import FinancialType, HolderType, RecommendationType
 from yfmcp.tools.news import get_company_news
 from yfmcp.tools.pricing import (
     _SNAPSHOT_NOT_FOUND_MESSAGE,
+    _quote_failure,
     _run_ticker_batch,
     _snapshot_ticker_not_found,
+    get_fast_info,
     get_ma_position,
     get_options_summary,
     get_price_stats,
@@ -1966,8 +1968,17 @@ async def get_position_score_inputs(ticker: str) -> str:
         price_failure = price["message"]
     else:
         price_failure = price_raw if not price and isinstance(price_raw, str) else ""
-    if len(failed_components) == len(component_payloads) and _snapshot_ticker_not_found(price_failure):
-        return json.dumps({"error": True, "code": "TICKER_NOT_FOUND", "message": _SNAPSHOT_NOT_FOUND_MESSAGE, "retryable": False})
+    if len(failed_components) == len(component_payloads):
+        # yfinance's price-stats error need not say "not found", so the quote decides, as in get_market_snapshot.
+        not_found = _snapshot_ticker_not_found(price_failure)
+        if not not_found:
+            try:
+                quote_failure = _quote_failure(await get_fast_info(ticker))
+            except Exception as exc:
+                quote_failure = str(exc)
+            not_found = quote_failure is not None and _snapshot_ticker_not_found(quote_failure)
+        if not_found:
+            return json.dumps({"error": True, "code": "TICKER_NOT_FOUND", "message": _SNAPSHOT_NOT_FOUND_MESSAGE, "retryable": False})
 
     # T1: analyst sentiment
     t1: dict = {

@@ -1813,6 +1813,25 @@ def _snapshot_component_message(message: str) -> str:
     return cleaned or "error in response"
 
 
+def _quote_failure(quote_raw: object) -> str | None:
+    """The failure text of a get_fast_info result, or None when it did not fail (F56; shared with F70 in 4.0.2)."""
+    if isinstance(quote_raw, Exception):
+        return str(quote_raw)
+    if not isinstance(quote_raw, str):
+        return None
+    try:
+        quote_parsed = json.loads(quote_raw)
+    except Exception:
+        return quote_raw
+    error = quote_parsed.get("error") if isinstance(quote_parsed, dict) else None
+    if isinstance(error, dict):
+        # get_market_quote's failure envelope: its code says whether the ticker exists.
+        return "TICKER_NOT_FOUND" if error.get("code") == ErrorCode.TICKER_NOT_FOUND else str(error.get("message") or "")
+    if error:
+        return str(quote_parsed.get("message") or "")
+    return None
+
+
 def _snapshot_ticker_not_found(message: str) -> bool:
     """The Worker's snapshotTickerNotFound (2.26.5, F56): a quote failure that says the ticker does not exist."""
     return re.search(r"not found|no data found|no price data found|api error 404|ticker_not_found", message, re.I) is not None
@@ -1884,21 +1903,7 @@ async def get_market_snapshot(
 
     # An unknown ticker fails as get_market_quote does, TICKER_NOT_FOUND and not retried, instead of a PARTIAL
     # snapshot that says RETRY (2.26.5, F56).
-    quote_raw = component_results[0]
-    quote_failure = None
-    if isinstance(quote_raw, Exception):
-        quote_failure = str(quote_raw)
-    elif isinstance(quote_raw, str):
-        try:
-            quote_parsed = json.loads(quote_raw)
-            error = quote_parsed.get("error") if isinstance(quote_parsed, dict) else None
-            if isinstance(error, dict):
-                # get_market_quote's failure envelope: its code says whether the ticker exists.
-                quote_failure = "TICKER_NOT_FOUND" if error.get("code") == ErrorCode.TICKER_NOT_FOUND else str(error.get("message") or "")
-            elif error:
-                quote_failure = str(quote_parsed.get("message") or "")
-        except Exception:
-            quote_failure = quote_raw
+    quote_failure = _quote_failure(component_results[0])
     if quote_failure is not None and _snapshot_ticker_not_found(quote_failure):
         return _mcp_failure("get_market_snapshot", ErrorCode.TICKER_NOT_FOUND, _SNAPSHOT_NOT_FOUND_MESSAGE,
                             meta_extra={"retryable": False})
