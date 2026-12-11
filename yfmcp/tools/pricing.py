@@ -1818,6 +1818,19 @@ def _snapshot_ticker_not_found(message: str) -> bool:
     return re.search(r"not found|no data found|no price data found|api error 404|ticker_not_found", message, re.I) is not None
 
 
+_OPTION_MONEYNESS = ["all", "itm", "otm", "near_money"]
+_OPTION_SORT_BY = ["strike", "volume", "openInterest", "relevance"]
+
+
+def _option_chain_enum_failure(moneyness: str, sort_by: str) -> dict | None:
+    """The Worker's optionChainEnumFailure (4.0.2, F77): INPUT_VALIDATION_ERROR for a value outside the declared enum."""
+    if moneyness not in _OPTION_MONEYNESS:
+        return {"error": True, "code": "INPUT_VALIDATION_ERROR", "message": f"moneyness must be one of {', '.join(_OPTION_MONEYNESS)}."}
+    if sort_by not in _OPTION_SORT_BY:
+        return {"error": True, "code": "INPUT_VALIDATION_ERROR", "message": f"sort_by must be one of {', '.join(_OPTION_SORT_BY)}."}
+    return None
+
+
 @yfinance_server.tool(name="get_market_snapshot", description="Compact market-state packet with separate live-quote and completed-bar dates, component status, price/range, moving-average trend, completed-session volume/liquidity, and technical indicators. Supports compact/full modes and ticker batches. Pass min_adv_usd for a caller-chosen threshold; meetsMinimum reports adv20dTradedValueUsd >= min_adv_usd.")
 async def get_market_snapshot(
     ticker: str | list[str],
@@ -2153,6 +2166,10 @@ async def get_option_chain(
     Returns:
         str: JSON string containing the option chain data
     """
+    # A value outside the declared enum is refused, not echoed as applied with nothing filtered (4.0.2, F77).
+    enum_failure = _option_chain_enum_failure(moneyness, sort_by)
+    if enum_failure:
+        return json.dumps(enum_failure)
 
     company = yf.Ticker(ticker)
     try:

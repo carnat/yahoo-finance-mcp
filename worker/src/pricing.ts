@@ -330,6 +330,20 @@ export async function getOptionExpirationDates(ticker: string): Promise<string> 
   }
 }
 
+const OPTION_MONEYNESS = ["all", "itm", "otm", "near_money"];
+const OPTION_SORT_BY = ["strike", "volume", "openInterest", "relevance"];
+
+/** INPUT_VALIDATION_ERROR for a moneyness or sort_by outside get_option_chain's enum, else null (4.0.2, F77). */
+export function optionChainEnumFailure(moneyness: string, sortBy: string): Record<string, unknown> | null {
+  if (!OPTION_MONEYNESS.includes(moneyness)) {
+    return { error: true, code: "INPUT_VALIDATION_ERROR", message: `moneyness must be one of ${OPTION_MONEYNESS.join(", ")}.` };
+  }
+  if (!OPTION_SORT_BY.includes(sortBy)) {
+    return { error: true, code: "INPUT_VALIDATION_ERROR", message: `sort_by must be one of ${OPTION_SORT_BY.join(", ")}.` };
+  }
+  return null;
+}
+
 export async function getOptionChain(
   ticker: string,
   expDate: string,
@@ -347,10 +361,17 @@ export async function getOptionChain(
   if (!["calls", "puts"].includes(optType)) {
     return `Error: option_type must be 'calls' or 'puts'`;
   }
+  // A value outside the declared enum is refused, not echoed as applied with nothing filtered (4.0.2, F77).
+  const enumFailure = optionChainEnumFailure(moneyness, sortBy);
+  if (enumFailure) return JSON.stringify(enumFailure);
 
   // auth=true (default): same crumb requirement as getOptionExpirationDates.
   try {
-    const expirationDates = JSON.parse(await getOptionExpirationDates(ticker)) as string[];
+    // A failed expirations lookup answers in text; pass it on so its RATE_LIMIT or TICKER_NOT_FOUND is kept, instead of
+    // a JSON parse error ("Unexpected token 'E'") (4.0.2, F76).
+    const expirationsRaw = await getOptionExpirationDates(ticker);
+    if (!expirationsRaw.trimStart().startsWith("[")) return expirationsRaw;
+    const expirationDates = JSON.parse(expirationsRaw) as string[];
     if (!Array.isArray(expirationDates) || expirationDates.length === 0) {
       return JSON.stringify({
         error: true,
@@ -2267,6 +2288,14 @@ export async function getPositionScoreInputs(ticker: string | string[]): Promise
       } else {
         componentStatus[name] = "OK";
       }
+    }
+    // An unknown ticker is TICKER_NOT_FOUND and not retried, as in get_market_snapshot, instead of a PARTIAL result
+    // whose six components all FAILED with RETRY (4.0.2, F70; F56's rule).
+    const priceFailure = priceRaw.status === "rejected"
+      ? String(priceRaw.reason instanceof Error ? priceRaw.reason.message : priceRaw.reason)
+      : typeof price.message === "string" ? price.message : Object.keys(price).length === 0 ? priceRaw.value : "";
+    if (failedComponents.length === Object.keys(componentPayloads).length && snapshotTickerNotFound(priceFailure)) {
+      return JSON.stringify({ error: true, code: "TICKER_NOT_FOUND", message: SNAPSHOT_NOT_FOUND_MESSAGE, retryable: false });
     }
     const degraded = failedComponents.length > 0 || limitedComponents.length > 0;
     // The components' notices (3.1.0) reach this tool's meta.warnings, once each.

@@ -533,6 +533,20 @@ _LEGACY_ERROR_FIELDS = (
 )
 
 
+# A data provider's request URL (Yahoo, Alpha Vantage, Finnhub) is not for callers: it can carry an API key, and it
+# buries the error text (4.0.2, F75 messages). SEC document URLs are public and stay.
+_PROVIDER_URL_RE = re.compile(r"https?://(?:[a-z0-9-]+\.)*(?:yahoo\.com|alphavantage\.co|finnhub\.io)(?::\d+)?[/?#]\S+", re.I)
+
+
+def _clean_provider_message(message: str) -> str:
+    """The Worker's cleanProviderMessage (4.0.2, F75): the message without provider request URLs."""
+    if not _PROVIDER_URL_RE.search(message):
+        return message
+    cleaned = re.sub(r"\s+([;,.])", r"\1", re.sub(r"\s+", " ", _PROVIDER_URL_RE.sub(" ", message))).strip()
+    cleaned = re.sub(r"[\s:]+$", "", cleaned)
+    return cleaned or "The upstream data provider request failed."
+
+
 def _classify_error_message(message: str) -> tuple[str, bool] | None:
     """(code, retryable) for an error payload that carries only a message: a provider
     429 is a retryable RATE_LIMIT and a timeout a retryable PROVIDER_TIMEOUT, as the
@@ -566,7 +580,7 @@ def _legacy_text_failure(tool: str, text: str) -> str | None:
         code = ErrorCode.PROVIDER_TIMEOUT
     else:
         code = ErrorCode.PROVIDER_ERROR
-    return _mcp_failure(tool, code, text)
+    return _mcp_failure(tool, code, _clean_provider_message(text))
 
 
 def _success_meta(tool: str, **kwargs) -> dict:
@@ -627,7 +641,7 @@ def _envelope_tool_result(tool: str, result: object) -> object:
                 meta_extra["error_extra"] = error_extra
             if "diagnostics" in parsed:
                 meta_extra["diagnostics"] = parsed["diagnostics"]
-            message = str(parsed.get("message") or "Tool returned a legacy error without details.")
+            message = _clean_provider_message(str(parsed.get("message") or "Tool returned a legacy error without details."))
             classified = None if parsed.get("code") else _classify_error_message(message)
             if classified is not None:
                 meta_extra["retryable"] = classified[1]

@@ -1428,6 +1428,13 @@ async def search_company_news(
     status = _build_collection_status(returned, sources_used, warnings)
     source_status = _compute_source_status(sources_used, warnings, returned, effective_sources, source_diagnostics)
     coverage = _build_coverage(source_status, None, safe_max, len(returned))
+    # The query ran over a capped pool: no match there is not "not found", and this tool has no cursor to retry the cut
+    # items with, so it never advises RETRY_TRUNCATED_SOURCE (4.0.2, F92).
+    if coverage.get("truncatedSources"):
+        if status == "NOT_FOUND":
+            status = "SOURCE_LIMITED_NOT_FOUND"
+        if coverage.get("recommendedNextAction") == "RETRY_TRUNCATED_SOURCE":
+            coverage["recommendedNextAction"] = "USE_RETURNED_CONTEXT" if returned else "CHECK_OFFICIAL_RELEASES"
     # F15: the top-level field follows coverage.state, which includes the truncation rule (decisions 10 and 18).
     source_coverage = coverage["state"]
     payload = {
@@ -1728,18 +1735,24 @@ async def get_sec_recent_events(
         return _mcp_failure("get_sec_recent_events", ErrorCode.INPUT_VALIDATION_ERROR, "filing_types must not be empty")
     retrieved_at = _utc_now_iso()
     with _url_policy.budget_watch() as sec_watch:
-        items, warnings, used = await _collect_sec_events(
+        sec_result = await _collect_sec_events(
             ticker,
             filing_types=selected_types,
             retrieved_at=retrieved_at,
             max_results=_coerce_max_results(max_results, 20),
             lookback_days=_coerce_lookback_days(lookback_days, 90),
         )
+    items, warnings, used = sec_result
+    # A ticker SEC has no CIK for (7203.T) is not eligible, as in get_company_news, not an SEC outage (4.0.2, F90).
+    no_cik = bool(getattr(sec_result, "no_cik", False))
+    if no_cik:
+        warnings = [{"code": "SOURCE_NOT_ELIGIBLE", "message": f"SEC has no filings for {ticker.upper()} (no SEC CIK).", "severity": "warning",
+                     "source": "sec", "attempted": False, "reasonCode": None}]
     # SEC_URL_INVALID is raised by the SEC provider's item builder (the news path and this tool share it, 2.17.0).
     items = [_enrich_news_item_for_llm(item) for item in items]
     status = _build_collection_status(items, ["sec"] if used else [], warnings)
     source_status = _mark_budget_starved_sources(
-        {"sec": {
+        {"sec": {"status": "NOT_ELIGIBLE", "rawCount": 0, "filteredCount": 0, "attempted": False, "reasonCode": None} if no_cik else {
             "status": ("OK" if items else "EMPTY_RESULT") if used else "PROVIDER_ERROR",
             "rawCount": len(items),
             "filteredCount": len(items),

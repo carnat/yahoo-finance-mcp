@@ -3190,6 +3190,59 @@ F-024, F-026, F-029). Both runtimes change alike.
 - **Tests:** 21 new parity cases in `scripts/parity/cases_audit_2251.py`.
 - **Rollback:** redeploy 2.25.0.
 
+## Audit Fixes Without New Fields (4.0.2)
+
+- **Why:** item 1 of "Recommended releases" in the 4.0.1 functional audit of 2026-12-11 (findings F64-F93). Every fix
+  below lands in both runtimes unless it says otherwise, with a parity or fixture case.
+- **F64, `extract_sec_filing_fact`:** `fact_type` "revenue" (or "total_revenue") with a `region` now routes to geographic
+  revenue for that region, as "geographic_revenue" does. Before, the Worker returned total revenue and echoed the region.
+- **F66, `extract_guidance` / `get_guidance_history`:** a gross-margin range followed by a past-tense verb ("gross margins
+  were 74.8% and 74.9%", "increased", "declined" and similar) is a reported figure, not guidance, and is no longer read
+  as one. A forward verb is not required, because table-form outlooks ("Gross Margin 83.0% - 84.9%") carry none.
+- **F70, `analyze_position_signals`:** when all six components fail and the price read is a not-found, the tool returns
+  `ok: false`, `TICKER_NOT_FOUND`, not retryable, with the snapshot's not-found message. Before, ok true, PARTIAL, RETRY.
+- **F71, SEC revenue facts on a 10-Q:** a discrete quarter value is labelled with its quarter ("FY2026 Q3"), not the year.
+- **F72, capital structure:** when the maturity ladder is TAGGED, `notLaddered` is empty and the gap uses the laddered
+  amount, so the coverage no longer counts the same debt as both laddered and unladdered.
+- **F74, `extract_funding_capex_schedule`:** "in exchange for up-front payments" and "made/paid ... up-front payments"
+  are reported spending (REPORTED_ACTUAL), not a commitment.
+- **F75 (clean-message half only):** provider request URLs (Yahoo, Alpha Vantage, Finnhub, with a path) are removed from
+  error messages; a bare host in guidance text is kept. `get_peer_valuations` that fails for every ticker names each
+  ticker and its code: "Yahoo quote summary failed for every ticker: AAA: TICKER_NOT_FOUND (...); ...". The classifier
+  merge (one code per failure kind) is a planner call and is not in this release.
+- **F76, `get_option_chain` (Worker only):** a failed expirations lookup keeps its code (RATE_LIMIT, TICKER_NOT_FOUND)
+  instead of turning into a JSON parse error. Python never parsed the error text.
+- **F77, `get_option_chain`:** a `moneyness` or `sort_by` value outside the schema enum is `INPUT_VALIDATION_ERROR`
+  before any fetch. Before, it was echoed as applied and filtered nothing.
+- **F82, `get_historical_put_call_ratio`:** when no observation comes back (any Alpha Vantage failure, an identity
+  mismatch, or no ratios), `dataDate` is null in the payload and the envelope. The Worker envelope's `meta.source` is
+  `alpha_vantage`, as in Python. The status-in-payload contract (ok true, `status: "RATE_LIMIT"`) is unchanged.
+- **F83, `extract_analyst_valuation_methods`:** a decimal broken by a space before a multiple ("37. 1x") is joined
+  before matching, so it reads 37.1x, not 1x.
+- **F86, Thai fund NAV:** a swap price of 0 means not offered and is now null.
+- **F88, earnings tools:** when the 8-K exhibit index cannot be read, `get_latest_earnings_release`,
+  `extract_earnings_metrics`, `extract_guidance` and `extract_management_commentary` no longer treat the 8-K wrapper as
+  the release; they return the existing retryable release-text-unread result. The `get_company_press_releases` half is
+  not in this release: it would add a warning code to that tool (planner call).
+- **F89, SEC news events:** the duplicate key includes the accession number, so two 8-Ks filed the same day are two
+  events.
+- **F90, `get_sec_recent_events`:** a ticker with no SEC CIK reports `sourceStatus.sec` `NOT_ELIGIBLE` with the
+  existing `SOURCE_NOT_ELIGIBLE` warning, as the news tools do since 2.16.0, instead of an unavailable source on every
+  call. This supersedes the 2.16.0 cases that kept this tool's old reporting.
+- **F92, `search_company_news`:** when a source's pool was cut (`truncatedSources` non-empty) and nothing matched, the
+  status is `SOURCE_LIMITED_NOT_FOUND`, not `NOT_FOUND`. The tool has no cursor, so it never advises
+  `RETRY_TRUNCATED_SOURCE`: the next action is `USE_RETURNED_CONTEXT` with a match and `CHECK_OFFICIAL_RELEASES`
+  without. `get_company_news` is unchanged.
+- **F93, Finnhub company news:** the request covers the caller's `start_date` and `end_date`. With only `end_date`, the
+  lookback counts back from it; with neither, from today as before.
+- **Not in this release:** the target-period half of F66 (needs a fiscal-calendar rule) and the items above marked as
+  planner calls.
+- **Contract:** no new fields, enum values or warning codes.
+- **Tests:** parity cases in `scripts/parity/cases_audit_402.py`; F82 in `cases_providers.py`; F90, F92 and F93 in
+  `cases_news_b.py` (with the cases they supersede updated); F71 in `scripts/test_sec_fact_payloads.py`; F76 in
+  `scripts/test_release_402_worker.py`.
+- **Rollback:** redeploy 4.0.1.
+
 ## recentUpgradeCount30d Without Rating History (4.0.1)
 
 - **Change:** `get_analyst_consensus` field `recentUpgradeCount30d` is now `null` in the Worker when the provider

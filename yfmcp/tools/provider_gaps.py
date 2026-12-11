@@ -173,8 +173,9 @@ async def get_historical_put_call_ratio(
             action=_recovery_for(result.status),
             capacity_class=_ALPHA_CAPACITY,
         )
-        payload["dataDate"] = requested_date.isoformat()
-        return _mcp_success(tool, payload, source="alpha_vantage", data_date=requested_date.isoformat())
+        # No observation came back, so there is no data date (4.0.2, F82).
+        payload["dataDate"] = None
+        return _mcp_success(tool, payload, source="alpha_vantage", data_date=None)
 
     response_symbol = str(result.payload.get("symbol") or ticker_u).upper()
     response_date = str(result.payload.get("date") or requested_date.isoformat())
@@ -187,8 +188,9 @@ async def get_historical_put_call_ratio(
             action="RETRY_OR_VERIFY_PROVIDER_RESPONSE",
             capacity_class=_ALPHA_CAPACITY,
         )
-        payload["dataDate"] = requested_date.isoformat()
-        return _mcp_success(tool, payload, source="alpha_vantage", data_date=requested_date.isoformat())
+        # No observation came back, so there is no data date (4.0.2, F82).
+        payload["dataDate"] = None
+        return _mcp_success(tool, payload, source="alpha_vantage", data_date=None)
 
     full_chain = _number(result.payload.get("put_call_ratio_full_chain"))
     expiration_rows: list[dict[str, object]] = []
@@ -209,8 +211,9 @@ async def get_historical_put_call_ratio(
             action="RETRY_OR_USE_PRIMARY_PROVIDER",
             capacity_class=_ALPHA_CAPACITY,
         )
-        payload["dataDate"] = requested_date.isoformat()
-        return _mcp_success(tool, payload, source="alpha_vantage", data_date=requested_date.isoformat())
+        # No observation came back, so there is no data date (4.0.2, F82).
+        payload["dataDate"] = None
+        return _mcp_success(tool, payload, source="alpha_vantage", data_date=None)
 
     payload = {
         "ticker": ticker_u,

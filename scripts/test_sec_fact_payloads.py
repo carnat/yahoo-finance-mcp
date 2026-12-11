@@ -1161,6 +1161,8 @@ class TestNamedFiscalYearAgrees(unittest.TestCase):
         self.assertEqual((got["evidence.accessionNumber"], got["evidence.filingType"]), (ACCN_10Q, "10-Q"))
         latest = self._same("q_latest")
         self.assertEqual((latest["value"], latest["code"]), (700000000, None))
+        # 4.0.2 (F71): a 91-day fp Q2 fact is the quarter, not the fiscal year.
+        self.assertEqual(latest["period"], "FY2026 Q2")
         self._same_payload("q_fy2025_filing_data")
 
     def test_get_filing_data_returns_the_same_payload(self) -> None:

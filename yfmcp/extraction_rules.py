@@ -198,7 +198,9 @@ _RANGE_SEP = r"\s*(?:to|and|-|–|—)\s*"
 _REVENUE_FIRST_RE = re.compile(rf"\brevenues?\s+(?:guidance|outlook|forecast)\b[^$.]{{0,40}}\$\s*{_AMOUNT}{_RANGE_SEP}\$?\s*{_AMOUNT}", _F)
 # "expects revenue between $X and $Y" / "guidance: revenue of $X to $Y" / "expectations for revenue of $X to $Y" (ASTS)
 _KEYWORD_FIRST_RE = re.compile(rf"(?:expects|expectations?|guidance|outlook)[^.\n]{{0,120}}revenue[^$]{{0,25}}\$?\s*{_AMOUNT}{_RANGE_SEP}\$?\s*{_AMOUNT}", _F)
-_GROSS_MARGIN_RE = re.compile(r"gross margin[^0-9]{0,20}([0-9]{1,2}(?:\.[0-9]+)?)\s*%\s*(?:to|and|-|–|—)\s*([0-9]{1,2}(?:\.[0-9]+)?)\s*%", _F)
+# A reported margin is not guidance (4.0.2, F66: NVDA's "GAAP and non-GAAP gross margins were 74.8% and 74.9%").
+_PAST_MARGIN = r"(?![^0-9]{0,20}\b(?:was|were|came in|increased|decreased|expanded|contracted|improved|declined|rose|fell)\b)"
+_GROSS_MARGIN_RE = re.compile(rf"gross margin{_PAST_MARGIN}[^0-9]{{0,20}}([0-9]{{1,2}}(?:\.[0-9]+)?)\s*%\s*(?:to|and|-|–|—)\s*([0-9]{{1,2}}(?:\.[0-9]+)?)\s*%", _F)
 # "net income per share" is EPS too (2.5.10, LITE: "Non-GAAP diluted net income per share of $4.05 to $4.35").
 _EPS_RE = re.compile(r"(?:expects|guidance|outlook)[^.\n]{0,120}(?:eps|earnings per share|net (?:income|earnings|loss) per share)[^$]{0,25}\$?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:to|and|-|–|—)\s*\$?\s*([0-9]+(?:\.[0-9]+)?)", _F)
 

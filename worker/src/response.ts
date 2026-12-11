@@ -435,6 +435,18 @@ function toolResult(value: unknown): ToolResult {
  * a retryable RATE_LIMIT and a timeout a retryable PROVIDER_TIMEOUT, as they
  * are for thrown errors. Null when the message names neither.
  */
+// A data provider's request URL (Yahoo, Alpha Vantage, Finnhub) is not for callers: it can carry an API key, and it
+// buries the error text (4.0.2, F75 messages). SEC document URLs are public and stay.
+const PROVIDER_URL_RE = /https?:\/\/(?:[a-z0-9-]+\.)*(?:yahoo\.com|alphavantage\.co|finnhub\.io)(?::\d+)?[/?#]\S+/gi;
+
+/** An error message without provider request URLs, its spacing and trailing colons tidied (4.0.2, F75). */
+export function cleanProviderMessage(message: string): string {
+  if (!PROVIDER_URL_RE.test(message)) return message;
+  PROVIDER_URL_RE.lastIndex = 0;
+  const cleaned = message.replace(PROVIDER_URL_RE, " ").replace(/\s+/g, " ").replace(/\s+([;,.])/g, "$1").trim().replace(/[\s:]+$/, "");
+  return cleaned || "The upstream data provider request failed.";
+}
+
 export function classifyErrorMessage(message: string): { code: string; retryable: boolean } | null {
   const lower = message.toLowerCase();
   if (lower.includes("rate limit") || /\b(?:error|http|status)[:\s]*429\b/.test(lower)) return { code: "RATE_LIMIT", retryable: true };
@@ -564,7 +576,7 @@ export function mcpSuccessFromValue(
     if (parsed != null && typeof parsed === "object" && (parsed as Record<string, unknown>).error === true) {
       const inner = parsed as Record<string, unknown>;
       const errorMessage = typeof inner.message === "string"
-        ? inner.message
+        ? cleanProviderMessage(inner.message)
         : "Tool returned a legacy error envelope without error details.";
       const classified = typeof inner.code === "string" ? null : classifyErrorMessage(errorMessage);
       const errorCode = typeof inner.code === "string" ? inner.code : classified?.code ?? "PROVIDER_ERROR";

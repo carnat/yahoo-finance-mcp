@@ -528,6 +528,11 @@ def _freshness(data_date: str | None, requested_as_of: date) -> dict[str, object
     }
 
 
+def _offered_swap_price(value: object) -> object:
+    """The SEC Thailand API sends a swap price of 0 when the class offers no switching: that is no price (4.0.2, F86)."""
+    return None if isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0 else value
+
+
 def _nav_result(
     identity: FundIdentity,
     rows: list[dict[str, Any]],
@@ -558,8 +563,8 @@ def _nav_result(
             "lastValue": latest.get("last_val"),
             "sellPrice": latest.get("sell_price"),
             "buyPrice": latest.get("buy_price"),
-            "sellSwapPrice": latest.get("sell_swap_price"),
-            "buySwapPrice": latest.get("buy_swap_price"),
+            "sellSwapPrice": _offered_swap_price(latest.get("sell_swap_price")),
+            "buySwapPrice": _offered_swap_price(latest.get("buy_swap_price")),
             "lastUpdatedAt": latest.get("last_upd_date"),
         } if latest else None),
         "nextCursor": next_cursor,
