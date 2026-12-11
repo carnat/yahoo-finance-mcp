@@ -121,7 +121,9 @@ _COMMITTED_RE = re.compile(r"\bcommitted\b|\bcommitments?\b|\bnon-?cancell?able\
 # A capex figure "net of proceeds from government incentives" is not an award (MU, 2.5.21).
 _INCENTIVE_OFFSET_RE = re.compile(r"\bnet of (?:the )?(?:proceeds|receipts) from (?:government )?incentives\b|\bnet of (?:government )?incentives\b|\b(?:proceeds|receipts) from government incentives\b", _F)
 # A reported period's spending or receipts: "For the first nine months of 2026, net cash used for investing activities ...".
-_REPORTED_RE = re.compile(r"\bnet cash (?:used|provided)\b|\b(?:during|for|in) the (?:first |last )?(?:three|six|nine|twelve) months\b|\bwe (?:spent|paid|received)\b|\b(?:was|were) (?:spent|paid|received)\b", _F)
+# An up-front payment the company made, or that a counterparty took "in exchange for", is paid (4.0.2, F74: AAPL's ASRs,
+# "financial institutions committed to deliver shares ... in exchange for up-front payments totaling $10.0 billion").
+_REPORTED_RE = re.compile(r"\bnet cash (?:used|provided)\b|\b(?:during|for|in) the (?:first |last )?(?:three|six|nine|twelve) months\b|\bwe (?:spent|paid|received)\b|\b(?:was|were) (?:spent|paid|received)\b|\bin exchange for up-?front payments?\b|\b(?:made|paid)\b[^.]{0,40}\bup-?front payments?\b", _F)
 _GUIDED_RE = re.compile(r"\bexpects?\b|\bexpected\b|\banticipates?\b|\banticipated\b|\bplans?\b|\bplanned\b|\bintends?\b|\bestimates?\b|\bestimated\b|\bprojects?\b|\bbudget(?:s|ed)?\b|\bguidance\b|\bforecasts?\b", _F)
 # "expenditures for property, plant, and equipment" is capex wording too (MU, 2.5.21).
 _CAPEX_RE = re.compile(r"\bcapital expenditures?\b|\b(?:expenditures for|purchases? of) property,? plant,? and equipment\b|\bcapex\b|\bconstruction\b|\bpurchase (?:commitments?|obligations?)\b|\binvest(?:ment)?s? (?:of|in)\b|\bspend(?:ing)?\b|\bfacilit(?:y|ies)\b|\bmanufactur\w*\b|\bsatellites?\b|\bdeploy\w*\b", _F)

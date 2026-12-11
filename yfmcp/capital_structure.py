@@ -2982,10 +2982,13 @@ def _ladder_coverage_block(debt: dict | None, instrument_rows: list[dict], ladde
     }
     # No instrument carries its own maturity but the filing tags the principal ladder: the ladder is what is placed,
     # and coverage at carrying amounts cannot be measured, so it is null, not 0 (2.26.5, F54: AAPL's 10-K).
-    if not laddered_any and ladder:
+    tagged_ladder_places = not laddered_any and bool(ladder)
+    if tagged_ladder_places:
         ladder_coverage["ladderedAmount"] = sum(r["amount"] for r in ladder)
         ladder_coverage["ladderedAmountBasis"] = "TAGGED"
         ladder_coverage["coveragePct"] = None
+        # The tagged ladder places these instruments' principal, so none is "not laddered" (4.0.2, F72).
+        ladder_coverage["notLaddered"] = []
     # When an outstanding instrument has no maturity and the filing tags no maturity ladder of its own.
     if unplaced and not ladder:
         listed = ", ".join(f"{u['instrument']} ({_js_number(u['amount'])})" for u in unplaced)
@@ -3099,9 +3102,10 @@ def capital_structure(ticker: str, source: IxSource, funding_matches: list[TextM
     reconciliation, carried = _instrument_reconciliation(instrument_rows, balance_doc, period_end, debt_value, warnings)
     # What separates the ladder from total debt: rows it cannot place, and rows whose amounts do not add up to it.
     if debt_value is not None:
-        unplaced_total = sum((u["amount"] for u in unplaced), 0)
+        unplaced_total = sum((u["amount"] for u in ladder_coverage["notLaddered"]), 0)
         ladder_coverage["gap"] = {
-            "amount": debt_value - laddered,
+            # Against the tagged ladder when that is what places the debt (4.0.2, F72), else carrying amounts.
+            "amount": debt_value - (ladder_coverage["ladderedAmount"] if ladder_coverage["ladderedAmountBasis"] == "TAGGED" else laddered),
             "inNotLaddered": unplaced_total,
             "inReconciliationDifference": reconciliation["difference"] if reconciliation["status"] == "NOT_RECONCILED" else None,
         }
@@ -3181,6 +3185,7 @@ _TARGET_BEFORE = re.compile(r"(\$|US\$|\u00a3|\u20ac|NT\$)\s?(\d[\d,]*(?:\.\d+)?
 _TARGET_TO = re.compile(rf"(?:price target|target price|\bPT\b|price objective)[^.\d$\u00a3\u20ac]{{0,40}}?{_CURRENCY}\s?{_NUM}(?![\d.,]*\s?%){_SUFFIX}", _F)
 _PERIOD_RE = re.compile(r"\b(?:FY|CY|F)\s?'?\d{2,4}E?\b|\b[12]H\s?'?\d{2,4}E?\b|\b(?:19|20)\d\dE?\b|\bNTM\b|\bnext[- ]twelve[- ]months\b|\bforward\b", _F)
 _METRIC = r"(EV\s?/\s?EBITDA|EV\s?/\s?sales|EV\s?/\s?revenue|EV\s?/\s?EBIT|P\s?/\s?E|price[- ]to[- ]earnings|price[- ]to[- ]sales|EBITDA|EBIT|sales|revenue|earnings|EPS|free cash flow|FCF|gross profit|book value|NAV)"
+_BROKEN_MULTIPLE_DECIMAL_RE = re.compile(r"\b(\d{1,3})\.\s+(\d+\s?(?:x|times)\b)", _F)
 _MULTIPLE_FIRST = re.compile(rf"\b(\d{{1,3}}(?:\.\d+)?)\s?(?:x|times)\b([^.;]{{0,40}}?)\b{_METRIC}\b", _F)
 _NOT_A_MULTIPLE_RE = re.compile(r"\b(?:than|grew|growth|increase[sd]?|faster|more)\b", _F)
 _METRIC_FIRST = re.compile(rf"\b{_METRIC}(?:\s+multiple)?\s+(?:of|at)\s+(?:about\s+|roughly\s+|approximately\s+|~)?(\d{{1,3}}(?:\.\d+)?)\s?(?:x|times)\b([^.;]{{0,30}})", _F)
@@ -3272,9 +3277,11 @@ def _sentence_methods(sentence: str) -> list[dict]:
         ev_window = bool(re.search(r"\bEV\b|enterprise value", window, _F)) or ev
         out.append({"method": "multiple", "multiple": multiple, "metric": norm_metric, "enterpriseValue": ev_window, "periods": _periods(window)})
 
-    for m in _MULTIPLE_FIRST.finditer(sentence):
+    # A decimal broken by a space ("37. 1x") is one number, not a multiple of 1 (4.0.2, F83).
+    joined = _BROKEN_MULTIPLE_DECIMAL_RE.sub(r"\1.\2", sentence)
+    for m in _MULTIPLE_FIRST.finditer(joined):
         add_multiple(m.group(1), m.group(3), f"{m.group(2)} {m.group(3)}")
-    for m in _METRIC_FIRST.finditer(sentence):
+    for m in _METRIC_FIRST.finditer(joined):
         add_multiple(m.group(2), m.group(1), f"{m.group(1)} {m.group(3)}")
     if re.search(r"\bdiscounted cash[- ]flow\b|\bDCF\b", sentence, _F):
         out.append({

@@ -1813,9 +1813,41 @@ def _snapshot_component_message(message: str) -> str:
     return cleaned or "error in response"
 
 
+def _quote_failure(quote_raw: object) -> str | None:
+    """The failure text of a get_fast_info result, or None when it did not fail (F56; shared with F70 in 4.0.2)."""
+    if isinstance(quote_raw, Exception):
+        return str(quote_raw)
+    if not isinstance(quote_raw, str):
+        return None
+    try:
+        quote_parsed = json.loads(quote_raw)
+    except Exception:
+        return quote_raw
+    error = quote_parsed.get("error") if isinstance(quote_parsed, dict) else None
+    if isinstance(error, dict):
+        # get_market_quote's failure envelope: its code says whether the ticker exists.
+        return "TICKER_NOT_FOUND" if error.get("code") == ErrorCode.TICKER_NOT_FOUND else str(error.get("message") or "")
+    if error:
+        return str(quote_parsed.get("message") or "")
+    return None
+
+
 def _snapshot_ticker_not_found(message: str) -> bool:
     """The Worker's snapshotTickerNotFound (2.26.5, F56): a quote failure that says the ticker does not exist."""
     return re.search(r"not found|no data found|no price data found|api error 404|ticker_not_found", message, re.I) is not None
+
+
+_OPTION_MONEYNESS = ["all", "itm", "otm", "near_money"]
+_OPTION_SORT_BY = ["strike", "volume", "openInterest", "relevance"]
+
+
+def _option_chain_enum_failure(moneyness: str, sort_by: str) -> dict | None:
+    """The Worker's optionChainEnumFailure (4.0.2, F77): INPUT_VALIDATION_ERROR for a value outside the declared enum."""
+    if moneyness not in _OPTION_MONEYNESS:
+        return {"error": True, "code": "INPUT_VALIDATION_ERROR", "message": f"moneyness must be one of {', '.join(_OPTION_MONEYNESS)}."}
+    if sort_by not in _OPTION_SORT_BY:
+        return {"error": True, "code": "INPUT_VALIDATION_ERROR", "message": f"sort_by must be one of {', '.join(_OPTION_SORT_BY)}."}
+    return None
 
 
 @yfinance_server.tool(name="get_market_snapshot", description="Compact market-state packet with separate live-quote and completed-bar dates, component status, price/range, moving-average trend, completed-session volume/liquidity, and technical indicators. Supports compact/full modes and ticker batches. Pass min_adv_usd for a caller-chosen threshold; meetsMinimum reports adv20dTradedValueUsd >= min_adv_usd.")
@@ -1871,21 +1903,7 @@ async def get_market_snapshot(
 
     # An unknown ticker fails as get_market_quote does, TICKER_NOT_FOUND and not retried, instead of a PARTIAL
     # snapshot that says RETRY (2.26.5, F56).
-    quote_raw = component_results[0]
-    quote_failure = None
-    if isinstance(quote_raw, Exception):
-        quote_failure = str(quote_raw)
-    elif isinstance(quote_raw, str):
-        try:
-            quote_parsed = json.loads(quote_raw)
-            error = quote_parsed.get("error") if isinstance(quote_parsed, dict) else None
-            if isinstance(error, dict):
-                # get_market_quote's failure envelope: its code says whether the ticker exists.
-                quote_failure = "TICKER_NOT_FOUND" if error.get("code") == ErrorCode.TICKER_NOT_FOUND else str(error.get("message") or "")
-            elif error:
-                quote_failure = str(quote_parsed.get("message") or "")
-        except Exception:
-            quote_failure = quote_raw
+    quote_failure = _quote_failure(component_results[0])
     if quote_failure is not None and _snapshot_ticker_not_found(quote_failure):
         return _mcp_failure("get_market_snapshot", ErrorCode.TICKER_NOT_FOUND, _SNAPSHOT_NOT_FOUND_MESSAGE,
                             meta_extra={"retryable": False})
@@ -2153,6 +2171,10 @@ async def get_option_chain(
     Returns:
         str: JSON string containing the option chain data
     """
+    # A value outside the declared enum is refused, not echoed as applied with nothing filtered (4.0.2, F77).
+    enum_failure = _option_chain_enum_failure(moneyness, sort_by)
+    if enum_failure:
+        return json.dumps(enum_failure)
 
     company = yf.Ticker(ticker)
     try:

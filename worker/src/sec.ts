@@ -1117,7 +1117,9 @@ async function getFilingDataUnchecked(
   const documentUrl = primaryDocumentUrl ?? indexUrl;
   const periodLabelRaw = String(picked.fy ?? "");
   // A named year is labelled as the period it selected, not by the fy of the filing that carried it (2.5.16).
-  const periodLabel = namedYearLabel ?? (periodLabelRaw && !periodLabelRaw.startsWith("FY") ? `FY${periodLabelRaw}` : periodLabelRaw);
+  const yearLabel = namedYearLabel ?? (periodLabelRaw && !periodLabelRaw.startsWith("FY") ? `FY${periodLabelRaw}` : periodLabelRaw);
+  // 4.0.2 (F71): a discrete quarter (fp Q1-Q4, a 60-110 day duration) is labelled "FY<yyyy> Q<n>", not by its year alone.
+  const periodLabel = namedYearLabel == null && yearLabel ? yearLabel + discreteQuarterSuffix(picked.fp, picked.start, picked.end) : yearLabel;
   const valueNum = picked.val != null ? Number(picked.val) : null;
   const rawValue = formatRawNumber(valueNum);
   const rawDenominator = formatRawNumber(denominator);
@@ -3303,4 +3305,12 @@ export async function querySecFilingIndex(
   if (query === "customer_concentration") return secIndexCustomerConcentration(ctx);
   if (query === "total_revenue") return secIndexTotalRevenue(ctx);
   return secIndexSegmentRevenue(ctx);
+}
+
+/** " Q<n>" for a discrete-quarter XBRL fact (fp Q1-Q4 with a 60-110 day duration), else "" (4.0.2, F71). */
+export function discreteQuarterSuffix(fp: unknown, start: unknown, end: unknown): string {
+  const m = /^Q([1-4])$/.exec(String(fp ?? "").trim().toUpperCase());
+  if (!m || start == null || end == null) return "";
+  const days = Math.round((Date.parse(String(end)) - Date.parse(String(start))) / 86_400_000);
+  return Number.isFinite(days) && days >= 60 && days <= 110 ? ` Q${m[1]}` : "";
 }

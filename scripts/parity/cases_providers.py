@@ -381,12 +381,12 @@ _pc("prv.putcall.unusable_expiration_rows_are_dropped", ["BR-PRV-004"],
 _pc("prv.putcall.date_mismatch_is_identity_mismatch", ["BR-PRV-004", "BR-PRV-006"], date="2024-03-15",
     routes={PC: {"json": {**PC_OK, "date": "2024-03-14"}}}, select=_view(detail=True),
     expect={"status": "PROVIDER_IDENTITY_MISMATCH", "source": None, "providerGapFilled": False, "capacityClass": "SCARCE_SHARED_QUOTA", "decisionGrade": False,
-            "evidenceClass": "CONTEXTUAL_PROVIDER_DATA", "dataDate": "2024-03-15", "recommendedNextAction": "RETRY_OR_VERIFY_PROVIDER_RESPONSE",
+            "evidenceClass": "CONTEXTUAL_PROVIDER_DATA", "dataDate": None, "recommendedNextAction": "RETRY_OR_VERIFY_PROVIDER_RESPONSE",
             "attempts": [{"provider": "alpha_vantage", "status": "OK", "attempted": True, "validationStatus": "PROVIDER_IDENTITY_MISMATCH", "cacheStatus": "MISS",
                           "url": "https://www.alphavantage.co/query?function=HISTORICAL_PUT_CALL_RATIO&symbol=AAPL&date=2024-03-15&apikey=REDACTED"}]})
 _pc("prv.putcall.symbol_mismatch_is_identity_mismatch", ["BR-PRV-006"], routes={PC: {"json": {**PC_OK, "symbol": "MSFT"}}}, select=_view(),
     expect={"status": "PROVIDER_IDENTITY_MISMATCH", "source": None, "providerGapFilled": False, "capacityClass": "SCARCE_SHARED_QUOTA", "decisionGrade": False,
-            "evidenceClass": "CONTEXTUAL_PROVIDER_DATA", "dataDate": "2024-03-15", "recommendedNextAction": "RETRY_OR_VERIFY_PROVIDER_RESPONSE",
+            "evidenceClass": "CONTEXTUAL_PROVIDER_DATA", "dataDate": None, "recommendedNextAction": "RETRY_OR_VERIFY_PROVIDER_RESPONSE",
             "attempts": [{"provider": "alpha_vantage", "status": "OK", "attempted": True, "validationStatus": "PROVIDER_IDENTITY_MISMATCH"}]})
 _pc("prv.putcall.reply_without_symbol_and_date_is_accepted_and_ticker_is_upper_cased", ["BR-PRV-006", "BR-PRV-004"], ticker="aapl",
     routes={PC: {"json": {"put_call_ratio_full_chain": 1}}}, select=_view(drop=("cacheStatus",)),
@@ -396,7 +396,7 @@ _pc("prv.putcall.reply_without_symbol_and_date_is_accepted_and_ticker_is_upper_c
 _pc("prv.putcall.matching_reply_without_ratio_or_rows_is_provider_error", ["BR-PRV-004", "BR-PRV-007"],
     routes={PC: {"json": {"symbol": "AAPL", "date": "2024-03-15", "put_call_ratio_by_expiration": []}}}, select=_view(),
     expect={"status": "PROVIDER_ERROR", "source": None, "providerGapFilled": False, "capacityClass": "SCARCE_SHARED_QUOTA", "decisionGrade": False,
-            "evidenceClass": "CONTEXTUAL_PROVIDER_DATA", "dataDate": "2024-03-15", "recommendedNextAction": "RETRY_OR_USE_PRIMARY_PROVIDER",
+            "evidenceClass": "CONTEXTUAL_PROVIDER_DATA", "dataDate": None, "recommendedNextAction": "RETRY_OR_USE_PRIMARY_PROVIDER",
             "attempts": [{"provider": "alpha_vantage", "status": "OK", "attempted": True}]})
 _pc("prv.putcall.second_identical_request_is_served_from_the_process_cache", ["BR-PRV-004"], calls=2, routes={PC: {"json": PC_OK}},
     select=lambda v: [[_data(x)["status"], _data(x)["cacheStatus"], _data(x)["providerAttempts"][0]["attempted"], _data(x)["providerAttempts"][0]["cacheStatus"]] for x in v],
@@ -457,6 +457,24 @@ _pc("prv.status.alpha_secret_in_note_is_redacted", ["BR-PRV-005"], routes={PC: {
     expect={"status": "RATE_LIMIT", "message": "rate limit for key REDACTED reached",
             "url": "https://www.alphavantage.co/query?function=HISTORICAL_PUT_CALL_RATIO&symbol=AAPL&date=2024-03-15&apikey=REDACTED"})
 
+
+# 4.0.2 (F82): an Alpha Vantage rate limit returns no observation, so neither the payload nor the envelope carries a data date,
+# and the envelope names Alpha Vantage (the Worker said yahoo_finance and echoed the requested date).
+def _pc_envelope_py():
+    async def py():
+        with _python_env({"ALPHA_VANTAGE_API_KEY": AV_KEY}):
+            return json.loads(await provider_gaps.get_historical_put_call_ratio("AAPL", "2024-03-15"))
+    return py
+
+
+_add("prv.putcall.rate_limit_has_no_data_date_and_names_alpha_vantage", ["BR-PRV-005", "F82"], _pc_envelope_py(),
+     _worker_js({"ALPHA_VANTAGE_API_KEY": AV_KEY},
+                'const r = await m.tools.callToolResult("get_historical_put_call_ratio", {"ticker": "AAPL", "date": "2024-03-15"}); '
+                'return r.value;'),
+     lambda v: {"ok": v.get("ok"), "metaSource": v["meta"]["source"], "metaDataDate": v["meta"]["dataDate"],
+                "status": v["data"]["status"], "dataDate": v["data"]["dataDate"]},
+     routes={PC: {"status": 429, "json": {"message": "slow"}}},
+     expect={"ok": True, "metaSource": "alpha_vantage", "metaDataDate": None, "status": "RATE_LIMIT", "dataDate": None})
 
 # ───────────────────────────── Companies House (BR-PRV-008) ─────────────────────────────
 

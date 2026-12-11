@@ -52,7 +52,11 @@ from yfmcp.pricing_notices import take_notices, unique_notices, with_notices
 from yfmcp.schemas import FinancialType, HolderType, RecommendationType
 from yfmcp.tools.news import get_company_news
 from yfmcp.tools.pricing import (
+    _SNAPSHOT_NOT_FOUND_MESSAGE,
+    _quote_failure,
     _run_ticker_batch,
+    _snapshot_ticker_not_found,
+    get_fast_info,
     get_ma_position,
     get_options_summary,
     get_price_stats,
@@ -1955,6 +1959,26 @@ async def get_position_score_inputs(ticker: str) -> str:
             limited_components.append(name)
         else:
             component_status[name] = "OK"
+    # An unknown ticker is TICKER_NOT_FOUND and not retried, as in get_market_snapshot, instead of a PARTIAL result
+    # whose six components all FAILED with RETRY (4.0.2, F70; F56's rule).
+    price_raw = results[2]
+    if isinstance(price_raw, Exception):
+        price_failure = str(price_raw)
+    elif isinstance(price.get("message"), str):
+        price_failure = price["message"]
+    else:
+        price_failure = price_raw if not price and isinstance(price_raw, str) else ""
+    if len(failed_components) == len(component_payloads):
+        # yfinance's price-stats error need not say "not found", so the quote decides, as in get_market_snapshot.
+        not_found = _snapshot_ticker_not_found(price_failure)
+        if not not_found:
+            try:
+                quote_failure = _quote_failure(await get_fast_info(ticker))
+            except Exception as exc:
+                quote_failure = str(exc)
+            not_found = quote_failure is not None and _snapshot_ticker_not_found(quote_failure)
+        if not_found:
+            return json.dumps({"error": True, "code": "TICKER_NOT_FOUND", "message": _SNAPSHOT_NOT_FOUND_MESSAGE, "retryable": False})
 
     # T1: analyst sentiment
     t1: dict = {
@@ -2194,7 +2218,8 @@ async def compare_peer_valuations(tickers: list[str], subject: str | None = None
     markets = [r for r in results if isinstance(r, dict)]
     errors = [_peer_valuation_error(t, str(r)) for t, r in zip(names, results) if not isinstance(r, dict)]
     if not markets:
-        return json.dumps({"error": True, "message": "Yahoo quote summary failed for every ticker: " + "; ".join(e["message"] for e in errors)})
+        # Each ticker with its code: provider messages with their URLs stripped read "error 429 for;" naming no ticker (4.0.2, F75).
+        return json.dumps({"error": True, "message": "Yahoo quote summary failed for every ticker: " + "; ".join(f"{e['ticker']}: {e['code']} ({e['message']})" for e in errors)})
     return json.dumps(_vl.peer_valuations(subject, markets, errors))
 
 

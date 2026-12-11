@@ -418,12 +418,14 @@ if (heading !== "PART I - FINANCIAL INFORMATION Net 31.5 Item 2") throw new Erro
         self.assertIn("function resolveEx991Url", self.worker)
         self.assertIn("function resolveEarningsContentSource", self.worker)
         helper = re.search(
-            r"async function resolveEarningsContentSource\([\s\S]*?return ex991 \? \{ url: ex991, sourceType: \"sec_8k_ex991\" \} : \{ url: srcUrl, sourceType \};",
+            # 4.0.2 (F88): an unread exhibit index is flagged indexFailed, not read as "no EX-99.1".
+            r"async function resolveEarningsContentSource\([\s\S]*?if \(ex991\.url\) return \{ url: ex991\.url, sourceType: \"sec_8k_ex991\" \};"
+            r"\s*return ex991\.indexFailed \? \{ url: srcUrl, sourceType, indexFailed: true \} : \{ url: srcUrl, sourceType \};",
             self.worker,
         )
         self.assertIsNotNone(helper)
         section = helper.group(0)
-        self.assertIn("resolveEx991Url(cikInt, accessionNumber)", section)
+        self.assertIn("resolveEx991UrlRead(cikInt, accessionNumber)", section)
         commentary = re.search(
             r"export async function extractManagementCommentary\([\s\S]*?return JSON\.stringify\(\{",
             self.worker,

@@ -19,6 +19,11 @@ import {
 import type { NewsProviderResultWithDiagnostics } from "./types.js";
 
 const FINNHUB_COMPANY_NEWS_API = "https://finnhub.io/api/v1/company-news";
+/** A YYYY-MM-DD request day, or null for anything else. */
+export function finnhubRequestDay(value: string): string | null {
+  const day = _str(value).trim();
+  return /^\d{4}-\d{2}-\d{2}$/.test(day) && !Number.isNaN(Date.parse(`${day}T00:00:00Z`)) ? day : null;
+}
 export async function collectFinnhubEvents(
   ticker: string,
   maxResults: number,
@@ -51,9 +56,11 @@ export async function collectFinnhubEvents(
     return { items, warnings, used: false, diagnostics };
   }
   try {
-    const now = new Date();
-    const from = new Date(now.getTime() - (lookbackDays ?? 14) * 86400000).toISOString().slice(0, 10);
-    const to = now.toISOString().slice(0, 10);
+    // 4.0.2 (F93): the request covers the caller's start_date / end_date; the lookback counts back from end_date when only
+    // that is given, and from today when neither is.
+    const to = finnhubRequestDay(endDate) ?? new Date().toISOString().slice(0, 10);
+    const from = finnhubRequestDay(startDate)
+      ?? new Date(Date.parse(`${to}T00:00:00Z`) - (lookbackDays ?? 14) * 86400000).toISOString().slice(0, 10);
     const url = `${FINNHUB_COMPANY_NEWS_API}?symbol=${encodeURIComponent(ticker.toUpperCase())}&from=${from}&to=${to}`;
     const resp = await providerFetch(url, { headers: { "User-Agent": UA, "X-Finnhub-Token": token } });
     if (!resp.ok) {

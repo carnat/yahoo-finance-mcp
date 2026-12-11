@@ -1538,6 +1538,9 @@ async def _fd_found_fact_result(
     # A named year is labelled as the period it selected, not by the fy of the filing that carried it (2.5.16).
     if named_year_label:
         period_label = named_year_label
+    elif period_label:
+        # 4.0.2 (F71): a discrete quarter (fp Q1-Q4, a 60-110 day duration) is labelled "FY<yyyy> Q<n>".
+        period_label += _discrete_quarter_suffix(picked.get("fp"), picked.get("start"), picked.get("end"))
 
     xbrl_context = _fd_build_xbrl_context(picked, concept_used, resolved_mode, segment_label)
 
@@ -2580,6 +2583,9 @@ async def extract_sec_filing_fact(
             routed_fact_type = FilingFactType.geographic_revenue if region is not None else None
     if routed_fact_type is not None or region is not None or fact_name is None:
         routed_fact_type = routed_fact_type or FilingFactType.geographic_revenue
+        # 4.0.2 (F64): a region narrows revenue to that region; total revenue for a regional request is a wrong answer.
+        if region is not None and routed_fact_type == FilingFactType.total_revenue:
+            routed_fact_type = FilingFactType.geographic_revenue
         raw = await get_filing_data(ticker=ticker, fact_type=routed_fact_type, region=region, filing_type=filing_type, period=period, period_mode=period_mode,
                                     accession_number=accession_number)
         parsed_payload: dict = {}
@@ -3561,3 +3567,15 @@ async def _resolve_periodic_filings(ticker: str, filing_type: str, accession_num
             filings.append(("latest_annual_fallback", yearly))
         return filings, None
     return [("primary", yearly)], None
+
+
+def _discrete_quarter_suffix(fp, start, end) -> str:
+    """" Q<n>" for a discrete-quarter XBRL fact (fp Q1-Q4 with a 60-110 day duration), else "" (4.0.2, F71)."""
+    m = _re.match(r"^Q([1-4])$", str(fp or "").strip().upper())
+    if not m or start is None or end is None:
+        return ""
+    try:
+        days = (datetime.date.fromisoformat(str(end)[:10]) - datetime.date.fromisoformat(str(start)[:10])).days
+    except ValueError:
+        return ""
+    return f" Q{m.group(1)}" if 60 <= days <= 110 else ""
