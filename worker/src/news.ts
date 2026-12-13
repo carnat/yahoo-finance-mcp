@@ -1017,9 +1017,17 @@ export async function searchCompanyNews(
     : out.items;
   const safeMax = clampInt(maxResults, 10, 1, 100);
   const matched = rankNewsItemsByRelevance(matchedAll).slice(0, safeMax);
-  const status = collectionStatus(matched, out.sourcesUsed, out.warnings);
+  let status = collectionStatus(matched, out.sourcesUsed, out.warnings);
   const sourceStatus = computeSourceStatus(out.sourcesUsed, out.warnings, matched, sources, out.sourceDiagnostics, out.budgetStarvedSources, out.disabledSources);
   const coverage = buildCoverage(sourceStatus, null, { callerLimit: safeMax, returnedCount: matched.length });
+  // The query ran over a capped pool: no match there is not "not found", and this tool has no cursor to retry the cut
+  // items with, so it never advises RETRY_TRUNCATED_SOURCE (4.0.2, F92).
+  if (Array.isArray(coverage.truncatedSources) && coverage.truncatedSources.length > 0) {
+    if (status === "NOT_FOUND") status = "SOURCE_LIMITED_NOT_FOUND";
+    if (coverage.recommendedNextAction === "RETRY_TRUNCATED_SOURCE") {
+      coverage.recommendedNextAction = matched.length > 0 ? "USE_RETURNED_CONTEXT" : "CHECK_OFFICIAL_RELEASES";
+    }
+  }
   // F15: the top-level field follows coverage.state, which includes the truncation rule (decisions 10 and 18).
   const sourceCoverage = _str(coverage.state);
   const payload: Record<string, unknown> = {
@@ -1257,9 +1265,17 @@ export async function getSecRecentEvents(
   }
   const watermark = isoUtc(new Date());
   const { result: sec, starved } = await withBudgetWatch(() => collectSecEvents(ticker, selectedTypes, clampInt(maxResults, 20, 1, 100), watermark, "", "", clampInt(lookbackDays, 90, 1, 3650)));
-  const status = collectionStatus(sec.items, sec.used ? ["sec"] : [], sec.warnings);
+  // A ticker SEC has no CIK for (7203.T) is not eligible, as in get_company_news, not an SEC outage (4.0.2, F90).
+  const secWarnings: Record<string, unknown>[] = sec.noCik
+    ? [{ code: "SOURCE_NOT_ELIGIBLE", message: `SEC has no filings for ${ticker.toUpperCase()} (no SEC CIK).`, severity: "warning", source: "sec", attempted: false, reasonCode: null }]
+    : sec.warnings;
+  const status = collectionStatus(sec.items, sec.used ? ["sec"] : [], secWarnings);
   const sourceStatus = markBudgetStarvedSources(
-    { sec: { status: sec.used ? (sec.items.length ? "OK" : "EMPTY_RESULT") : "PROVIDER_ERROR", rawCount: sec.items.length, filteredCount: sec.items.length } },
+    {
+      sec: sec.noCik
+        ? { status: "NOT_ELIGIBLE", rawCount: 0, filteredCount: 0, attempted: false, reasonCode: null }
+        : { status: sec.used ? (sec.items.length ? "OK" : "EMPTY_RESULT") : "PROVIDER_ERROR", rawCount: sec.items.length, filteredCount: sec.items.length },
+    },
     starved ? ["sec"] : [],
   );
   const sourceCoverage = computeSourceCoverage(sourceStatus);
@@ -1268,7 +1284,7 @@ export async function getSecRecentEvents(
     ticker: ticker.toUpperCase(),
     items: sec.items.map(enrichNewsItemForLlm),
     meta: { sourcesUsed: sec.used ? ["sec"] : [], watermark },
-    warnings: sec.warnings,
+    warnings: secWarnings,
     sourceCoverage,
     coverage,
     sourceStatus,

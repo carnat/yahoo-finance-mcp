@@ -742,7 +742,21 @@ CASES += [
                    "finnhub": {"status": "OK", "acceptedCount": 120, "collectedCount": 100, "returnedCount": 1, "truncatedCount": 119,
                                "hasMoreAccepted": True},
                    "truncatedSources": [{"source": "finnhub", "acceptedCount": 120, "returnedCount": 1, "truncatedCount": 119}],
-                   "action": "RETRY_TRUNCATED_SOURCE", "state": "PARTIAL", "status": None, "sourceCoverage": "PARTIAL"}),
+                   # 4.0.2 (F92): search_company_news has no cursor to retry the cut rows with, so it never advises
+                   # RETRY_TRUNCATED_SOURCE; with a match returned it advises USE_RETURNED_CONTEXT.
+                   "action": "USE_RETURNED_CONTEXT", "state": "PARTIAL", "status": None, "sourceCoverage": "PARTIAL"}),
+    # 4.0.2 (F92): no match in a capped pool is not NOT_FOUND. The 20 rows past the pool were never searched, so the status is
+    # SOURCE_LIMITED_NOT_FOUND and the next action CHECK_OFFICIAL_RELEASES, not a retry the tool cannot do.
+    _scenario(
+        "news.coverage.search_pool_cap_with_no_match_is_source_limited", ["BR-NWS-192", "BR-NWS-260", "F92"],
+        lambda: server.search_company_news("AAPL", "zebra merger", "", "", ["finnhub"], 10),
+        'm.yahooFinance.searchCompanyNews("AAPL", "zebra merger", "", "", ["finnhub"], 10)',
+        env=FINNHUB_ENV, routes=_finnhub(_ROWS_10_DAYS),
+        select=lambda v: {"returned": len(v["items"]), "status": v.get("status"),
+                          "truncated": [t["source"] for t in v["coverage"]["truncatedSources"]],
+                          "action": v["coverage"]["recommendedNextAction"]},
+        expect={"returned": 0, "status": "SOURCE_LIMITED_NOT_FOUND", "truncated": ["finnhub"],
+                "action": "CHECK_OFFICIAL_RELEASES"}),
     # Decision 18: a mixed output that fills max_results stays FULL although Finnhub is in truncatedSources. 6 Yahoo items (today,
     # the newest) and 4 of Finnhub's 40 accepted rows fill the 10 slots (all HIGH relevance), so the caller's limit cut Finnhub.
     # A full output never turns PARTIAL, in either runtime.
@@ -760,6 +774,20 @@ CASES += [
         expect={"returned": 10, "sources": ["finnhub", "yahoo_finance_news"],
                 "truncatedSources": [{"source": "finnhub", "acceptedCount": 40, "returnedCount": 4, "truncatedCount": 36}],
                 "state": "FULL", "action": "RETRY_TRUNCATED_SOURCE", "sourceCoverage": "FULL"}),
+    # 4.0.2 (F93): Finnhub is asked for the caller's start_date / end_date, not today minus the lookback. Only the dated URL is
+    # stubbed, so a request for any other window fails as an unstubbed fetch.
+    _scenario(
+        "news.finnhub.request_covers_the_callers_dates", ["BR-NWS-219", "F93"],
+        lambda: server.get_public_event_timeline("AAPL", "2026-09-01", "2026-09-20", ["finnhub"], 50, False),
+        'm.yahooFinance.getPublicEventTimeline("AAPL", "2026-09-01", "2026-09-20", ["finnhub"], 50, false)',
+        env=FINNHUB_ENV,
+        routes={"https://finnhub.io/api/v1/company-news?symbol=AAPL&from=2026-09-01&to=2026-09-20":
+                {"json": [_frow(i, text=f"AAPL September story {i}", datetime=_epoch(f"2026-09-{10 + i:02d}T09:00:00Z"))
+                          for i in range(3)]}},
+        select=lambda v: {"finnhub": v["sourceStatus"]["finnhub"]["status"],
+                          "days": sorted(str(i.get("timestamp"))[:10] for i in v.get("timeline") or []
+                                         if i.get("source") == "finnhub")},
+        expect={"finnhub": "OK", "days": ["2026-09-10", "2026-09-11", "2026-09-12"]}),
     # Card 192: a retryable failure (RATE_LIMITED / TIMEOUT) sets the next action to RETRY_RETRYABLE_SOURCES, ahead of CHECK_OFFICIAL_RELEASES and
     # RETRY_TRUNCATED_SOURCE.
     _scenario(
@@ -875,7 +903,8 @@ CASES += [
                    "lookback_0": {"returned": 5, "status": "OK", "acceptedCount": 12, "collectedCount": 12, "truncatedCount": 7}}),
 ]
 
-# --- date window with explicit dates: the 14-day lookback is always applied (BR-NWS-212, 213, 248) --------------------
+# --- date window: the 14-day lookback applies without a start date; a start date is the lower bound (BR-NWS-212, 213, 248;
+# 4.0.2 PY-7 supersedes the two search cases that pinned the lookback over explicit dates) ---------------------------------
 _WINDOW_ROWS = [_frow(1, days=45, text="Story old"), _frow(2, days=20, text="Story mid"), _frow(3, days=3, text="Story fresh"),
                 _frow(4, days=14, text="Story on the cutoff day"), _frow(5, days=15, text="Story the day before the cutoff"),
                 {"headline": "Story without a timestamp"}]
@@ -891,30 +920,32 @@ CASES += [
         expect={"items": ["Story fresh", "Story on the cutoff day"],
                 "finnhub": {"status": "OK", "rawCount": 6, "acceptedCount": 2, "returnedCount": 2, "rejectedCount": 4,
                             "rejectionCounts": {"DATE_OUTSIDE_WINDOW": 4}}}),
-    # Card 213: search_company_news fixes the lookback at 14 days and AND-s it with start_date, so start_date 2026-09-01 does not
-    # reach the older rows.
+    # Card 213, 4.0.2 (PY-7, completes F93): start_date is the lower bound and the 14-day lookback no longer cuts it, so
+    # start_date 2026-09-01 reaches the row 20 days old; the row 45 days old (08-31) and the undated row are rejected.
+    # Before 4.0.2 only the two rows inside the lookback came back.
     _scenario(
-        "news.window.search_start_date_is_truncated_by_the_14_day_lookback", ["BR-NWS-213", "BR-NWS-248", "BR-NWS-212"],
+        "news.window.search_start_date_is_the_lower_bound", ["BR-NWS-213", "BR-NWS-248", "BR-NWS-212", "PY-7"],
         lambda: server.search_company_news("AAPL", "story", "2026-09-01", "", ["finnhub"], 10),
         'm.yahooFinance.searchCompanyNews("AAPL", "story", "2026-09-01", "", ["finnhub"], 10)',
         env=FINNHUB_ENV, routes=_finnhub(_WINDOW_ROWS),
         select=lambda v: {"items": [i["title"] for i in v["items"]], "matchCount": v["matchCount"], "finnhub": _status_rows(v, "finnhub")},
-        expect={"items": ["Story fresh", "Story on the cutoff day"], "matchCount": 2,
-                "finnhub": {"status": "OK", "rawCount": 6, "acceptedCount": 2, "returnedCount": 2, "rejectedCount": 4,
-                            "rejectionCounts": {"DATE_OUTSIDE_WINDOW": 4}}}),
-    # Card 248: start 2026-07-01, end 2026-09-30, today 2026-10-15: the lookback leaves only 10-01 onward and end_date removes
-    # all of those, so a matching August row is lost and nothing warns. (Finnhub is also asked only for the lookback range.)
+        expect={"items": ["Story fresh", "Story on the cutoff day", "Story the day before the cutoff", "Story mid"], "matchCount": 4,
+                "finnhub": {"status": "OK", "rawCount": 6, "acceptedCount": 4, "returnedCount": 4, "rejectedCount": 2,
+                            "rejectionCounts": {"DATE_OUTSIDE_WINDOW": 2}}}),
+    # Card 248, 4.0.2 (PY-7, completes F93): start 2026-07-01, end 2026-09-30, today 2026-10-15: the matching August row is
+    # kept and the row after end_date is rejected. Before 4.0.2 the lookback from today removed the August row too, and
+    # nothing came back.
     _scenario(
-        "news.window.search_explicit_historical_range_returns_nothing_without_warning", ["BR-NWS-248", "BR-NWS-213"],
+        "news.window.search_explicit_historical_range_keeps_rows_inside_it", ["BR-NWS-248", "BR-NWS-213", "PY-7"],
         lambda: server.search_company_news("MSFT", "acquisition", "2026-07-01", "2026-09-30", ["finnhub"], 10),
         'm.yahooFinance.searchCompanyNews("MSFT", "acquisition", "2026-07-01", "2026-09-30", ["finnhub"], 10)',
         env=FINNHUB_ENV,
         routes=_finnhub([_frow(1, ticker="MSFT", days=30, text="MSFT acquisition Aug"), _frow(2, ticker="MSFT", days=3, text="MSFT acquisition now")]),
         select=lambda v: {"items": [i["title"] for i in v["items"]], "matchCount": v["matchCount"], "status": v.get("status"),
                           "warnings": _warning_codes(v), "finnhub": _status_rows(v, "finnhub")},
-        expect={"items": [], "matchCount": 0, "status": "NOT_FOUND", "warnings": [],
-                "finnhub": {"status": "EMPTY_RESULT", "rawCount": 2, "acceptedCount": 0, "returnedCount": 0, "rejectedCount": 2,
-                            "rejectionCounts": {"DATE_OUTSIDE_WINDOW": 2}}}),
+        expect={"items": ["MSFT acquisition Aug"], "matchCount": 1, "status": None, "warnings": [],
+                "finnhub": {"status": "OK", "rawCount": 2, "acceptedCount": 1, "returnedCount": 1, "rejectedCount": 1,
+                            "rejectionCounts": {"DATE_OUTSIDE_WINDOW": 1}}}),
 ]
 
 
@@ -1003,13 +1034,16 @@ CASES += [
         expect={"items": [["8-K", "regulatory", "2026-10-01T00:00:00Z", "MEDIUM", "000001"]],
                 "warnings": [["PUBLISHED_AT_ESTIMATED", "acceptedAt unavailable for 8-K; filingDate used."]], "status": None,
                 "sourcesUsed": ["sec"]}),
-    # Card 195 edge: no CIK / no submissions -> SEC reported unavailable and not used.
+    # Card 195 edge: no CIK -> SEC not used. Since 4.0.2 (F90) it is reported not eligible, as the news tools report it, not as
+    # an unavailable source. The SEC index is read and lacks the ticker (an empty index counts as unread in Python and as
+    # read in the Worker, an edge this release leaves as it was).
     _scenario(
-        "news.sec.unknown_ticker_reports_source_unavailable", ["BR-NWS-195"],
+        "news.sec.unknown_ticker_reports_sec_not_eligible", ["BR-NWS-195", "F90"],
         lambda: server.get_sec_recent_events("ACME", ["8-K"], 90, 20),
         'm.yahooFinance.getSecRecentEvents("ACME", ["8-K"], 90, 20)',
-        submissions=(None, None), routes={SEC_TICKERS_URL: {"json": {}}}, select=_sec_view,
-        expect={"items": [], "warnings": [["SOURCE_UNAVAILABLE", "SEC submissions source unavailable."]],
+        submissions=(None, None), routes={SEC_TICKERS_URL: {"json": {"0": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple Inc."}}}},
+        select=_sec_view,
+        expect={"items": [], "warnings": [["SOURCE_NOT_ELIGIBLE", "SEC has no filings for ACME (no SEC CIK)."]],
                 "status": "SOURCE_LIMITED_NOT_FOUND", "sourcesUsed": []}),
     # Card 237: blank filing types are INPUT_VALIDATION_ERROR and an empty list means the default three forms, in both runtimes (the
     # Worker since 2.19.0, B-G8; until then a blank type matched nothing and [] accepted every form).
@@ -3639,11 +3673,12 @@ CASES += [
         lambda: server.get_company_news("ACME", 10, 14, ["sec"]), 'm.yahooFinance.getCompanyNews("ACME", 10, 14, ["sec"])',
         submissions=(f"{SEC_CIK:010d}", None), routes=_SUBMISSIONS_DOWN_ROUTES, select=_sec_eligibility_view,
         expect=_NO_CIK_EXPECT["news.sec.submissions_fetch_failure_stays_provider_error"]["expect"]),
-    # get_sec_recent_events keeps its own reporting for a no-CIK ticker (§8.4: not a news-source selection).
+    # get_sec_recent_events kept its own reporting for a no-CIK ticker until 4.0.2 (§8.4: not a news-source selection). It
+    # reported an unavailable source on every call (audit F90); it now reports SEC not eligible, as point 7 does for the news tools.
     _scenario(
-        "news.sec.no_cik_sec_recent_events_reporting_is_unchanged", ["RNEWS2-8.4", "BR-NWS-195"],
+        "news.sec.no_cik_sec_recent_events_reports_not_eligible", ["RNEWS2-8.4", "BR-NWS-195", "F90"],
         lambda: server.get_sec_recent_events("ACME", ["8-K"], 90, 20), 'm.yahooFinance.getSecRecentEvents("ACME", ["8-K"], 90, 20)',
         submissions=(None, None), routes=_NO_CIK_ROUTES, select=_sec_view,
-        expect={"items": [], "warnings": [["SOURCE_UNAVAILABLE", "SEC submissions source unavailable."]],
+        expect={"items": [], "warnings": [["SOURCE_NOT_ELIGIBLE", "SEC has no filings for ACME (no SEC CIK)."]],
                 "status": "SOURCE_LIMITED_NOT_FOUND", "sourcesUsed": []}),
 ]

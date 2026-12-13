@@ -255,7 +255,8 @@ export async function getHistoricalPutCallRatio(ticker: string, date: string): P
       source: null,
       providerGapFilled: false,
       capacityClass: "SCARCE_SHARED_QUOTA",
-      dataDate: normalizedDate,
+      // No observation came back, so there is no data date (4.0.2, F82).
+      dataDate: null,
       evidenceClass: "CONTEXTUAL_PROVIDER_DATA",
       decisionGrade: false,
       providerAttempts: attempts,
@@ -272,7 +273,8 @@ export async function getHistoricalPutCallRatio(ticker: string, date: string): P
       source: null,
       providerGapFilled: false,
       capacityClass: "SCARCE_SHARED_QUOTA",
-      dataDate: normalizedDate,
+      // No observation came back, so there is no data date (4.0.2, F82).
+      dataDate: null,
       evidenceClass: "CONTEXTUAL_PROVIDER_DATA",
       decisionGrade: false,
       providerAttempts: attempts,
@@ -296,7 +298,7 @@ export async function getHistoricalPutCallRatio(ticker: string, date: string): P
       source: null,
       providerGapFilled: false,
       capacityClass: "SCARCE_SHARED_QUOTA",
-      dataDate: normalizedDate,
+      dataDate: null,
       evidenceClass: "CONTEXTUAL_PROVIDER_DATA",
       decisionGrade: false,
       providerAttempts: attempts,

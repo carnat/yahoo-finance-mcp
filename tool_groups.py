@@ -15,7 +15,7 @@ import types
 from pathlib import Path
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
-from yfmcp.envelope import ErrorCode, _envelope_tool_result, _mcp_failure
+from yfmcp.envelope import ErrorCode, _envelope_tool_result, _mcp_failure, _thrown_error_failure
 from yfmcp.validation import TICKER_CAPS, ticker_cap_failure, validate_tool_args
 
 
@@ -326,9 +326,12 @@ async def _route_grouped_call(
     gate_failure = validate_tool_args(action, params)
     if gate_failure is not None:
         return gate_failure
-    result = handler(*bound.args, **bound.kwargs)
-    if inspect.isawaitable(result):
-        result = await result
+    try:
+        result = handler(*bound.args, **bound.kwargs)
+        if inspect.isawaitable(result):
+            result = await result
+    except Exception as exc:  # noqa: BLE001 - a thrown error is a coded failure, as in the Worker (4.0.2, PY-2)
+        return _thrown_error_failure(action, exc)
     return _envelope_tool_result(action, result)
 
 

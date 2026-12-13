@@ -10,11 +10,13 @@ import asyncio
 import datetime
 import json
 import os
+import re as _re
 import urllib.parse as _urlparse
 import urllib.request as _urlrequest
 import urllib.error as _urlerror
 
 from yfmcp import url_policy as _url_policy
+from yfmcp.envelope import _clean_provider_message
 from yfmcp.util import _to_iso_utc
 from yfmcp.clients.market_providers import _PROVIDER_USER_AGENT
 from yfmcp.news.shared import (
@@ -28,6 +30,17 @@ from yfmcp.news.shared import (
 
 _FINNHUB_NEWS_API = "https://finnhub.io/api/v1/company-news"
 
+
+def _finnhub_request_day(value: str) -> str | None:
+    """A YYYY-MM-DD request day, or None for anything else."""
+    day = str(value or "").strip()
+    if not _re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        return None
+    try:
+        datetime.datetime.strptime(day, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return day
 
 async def _collect_finnhub_events(
     ticker: str,
@@ -65,10 +78,12 @@ async def _collect_finnhub_events(
         diagnostics["attempted"] = False
         return items, warnings, False, diagnostics
 
-    from_day = (
-        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=lookback_days or 14)
+    # 4.0.2 (F93): the request covers the caller's start_date / end_date; the lookback counts back from end_date when only
+    # that is given, and from today when neither is.
+    to_day = _finnhub_request_day(end_date) or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    from_day = _finnhub_request_day(start_date) or (
+        datetime.datetime.strptime(to_day, "%Y-%m-%d") - datetime.timedelta(days=lookback_days or 14)
     ).strftime("%Y-%m-%d")
-    to_day = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     query = _urlparse.urlencode({
         "symbol": ticker.upper(),
         "from": from_day,
@@ -110,7 +125,7 @@ async def _collect_finnhub_events(
     except Exception as exc:
         warnings.append({
             "code": "SOURCE_UNAVAILABLE",
-            "message": f"Finnhub source unavailable: {exc}",
+            "message": f"Finnhub source unavailable: {_clean_provider_message(str(exc))}",
             "severity": "warning",
         })
         return items, warnings, False, diagnostics

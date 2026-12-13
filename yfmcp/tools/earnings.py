@@ -350,8 +350,16 @@ async def _resolve_earnings_content_source(src: dict) -> dict:
         cik_int = 0
     if not accession_number or not cik_int:
         return {"url": src_url, "sourceType": source_type}
-    ex991 = await _resolve_ex991_url(accession_number, cik_int)
-    return {"url": ex991, "sourceType": "sec_8k_ex991"} if ex991 else {"url": src_url, "sourceType": source_type}
+    try:
+        ex991 = await _resolve_ex991_url(accession_number, cik_int)
+    except Exception:  # noqa: BLE001 - as the Worker's catch: the 8-K's own document
+        return {"url": src_url, "sourceType": source_type}
+    if ex991:
+        return {"url": ex991, "sourceType": "sec_8k_ex991"}
+    # An exhibit index that could not be read does not say the 8-K has no EX-99.1: the wrapper is not the release (4.0.2, F88).
+    if _edgar_html_read_failed(_edgar_build_filing_urls(cik_int, accession_number, None)[0]):
+        return {"url": src_url, "sourceType": source_type, "indexFailed": True}
+    return {"url": src_url, "sourceType": source_type}
 
 
 def _latest_past_earnings_date(dates: list, now: datetime.datetime | None = None) -> str | None:
@@ -457,10 +465,13 @@ async def get_latest_earnings_release(ticker: str, period: str = "latest") -> st
                 with_content["contentUrl"] = content["url"] or None
         sources[0] = with_content
     if source and str(source.get("sourceType") or "") != "yahoo_estimate":
-        period_info = await _resolve_earnings_period_from_source(source, content)
-        # The document the period came from could not be read (a failed read, not a 404) (3.8.0).
+        index_failed = bool(content and content.get("indexFailed"))
+        period_info = (_extract_earnings_period_from_text("") if index_failed
+                       else await _resolve_earnings_period_from_source(source, content))
+        # The document the period came from could not be read (a failed read, not a 404) (3.8.0), or the 8-K's exhibit
+        # index was not read, so the release was not either (4.0.2, F88).
         period_url = str((content or source).get("url") or "")
-        if period_url.startswith(SEC_ARCHIVES_PREFIX) and _edgar_html_read_failed(period_url):
+        if period_url.startswith(SEC_ARCHIVES_PREFIX) and (index_failed or _edgar_html_read_failed(period_url)):
             data["warnings"] = [*(data.get("warnings") or []), _release_text_unread_warning(period_url)]
         prior_period = data.get("period")
         data.update(period_info)
@@ -743,10 +754,12 @@ async def extract_earnings_metrics(
         evidence_items.append(value["evidence"])
 
     if src_url and src_url.startswith(SEC_ARCHIVES_PREFIX):
-        html = await _edgar_get_html(src_url, max_bytes=5_000_000)
+        # An exhibit index that was not read leaves the release unread, not the 8-K wrapper read in its place (4.0.2, F88).
+        index_failed = bool(content.get("indexFailed"))
+        html = None if index_failed else await _edgar_get_html(src_url, max_bytes=5_000_000)
         text = _strip_html_blocks(_sanitize_sec_html(html or ""))
         period_info = _extract_earnings_period_from_text(text)
-        if not html and not xbrl_metrics and _edgar_html_read_failed(src_url):
+        if not html and not xbrl_metrics and (index_failed or _edgar_html_read_failed(src_url)):
             warnings.append(_release_text_unread_warning(src_url))
     if not xbrl_metrics and src_url.startswith(SEC_ARCHIVES_PREFIX):
         hits = {key: _extract_release_text_metric(text, key) for key in ("revenue", "epsDiluted", "grossMargin", "operatingIncome", "freeCashFlow", "capex")}
@@ -844,7 +857,7 @@ async def extract_guidance(ticker: str, period: str = "latest") -> str:
     if not src_url.startswith(SEC_ARCHIVES_PREFIX):
         return not_read("RELEASE_NOT_RESOLVED", "No SEC earnings release was resolved, so guidance was not read.", False)
     try:
-        html = await _edgar_get_html(src_url, max_bytes=5_000_000)
+        html = None if content.get("indexFailed") else await _edgar_get_html(src_url, max_bytes=5_000_000)
     except Exception:  # noqa: BLE001 - reported as unread, never as undisclosed
         html = None
     if not html:
@@ -950,7 +963,10 @@ async def extract_management_commentary(ticker: str, period: str = "latest", top
     src_url = content["url"]
     text = ""
     warnings: list[dict] = []
-    if src_url.startswith(SEC_ARCHIVES_PREFIX):
+    if src_url.startswith(SEC_ARCHIVES_PREFIX) and content.get("indexFailed"):
+        # The exhibit index was not read: the 8-K wrapper is not the release (4.0.2, F88).
+        warnings.append(_release_text_unread_warning(src_url))
+    elif src_url.startswith(SEC_ARCHIVES_PREFIX):
         html = await _edgar_get_html(src_url, max_bytes=5_000_000)
         text = _strip_html_blocks(_sanitize_sec_html(html or ""))
         # A failed read is not a 404 or an empty page: only the failure is reported (3.9.0).

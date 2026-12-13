@@ -3190,6 +3190,98 @@ F-024, F-026, F-029). Both runtimes change alike.
 - **Tests:** 21 new parity cases in `scripts/parity/cases_audit_2251.py`.
 - **Rollback:** redeploy 2.25.0.
 
+## Audit Fixes Without New Fields (4.0.2)
+
+- **Why:** item 1 of "Recommended releases" in the 4.0.1 functional audit of 2026-12-11 (findings F64-F93). Every fix
+  below lands in both runtimes unless it says otherwise, with a parity or fixture case.
+- **F64, `extract_sec_filing_fact`:** `fact_type` "revenue" (or "total_revenue") with a `region` now routes to geographic
+  revenue for that region, as "geographic_revenue" does. Before, the Worker returned total revenue and echoed the region.
+- **F66, `extract_guidance` / `get_guidance_history`:** a gross-margin range followed by a past-tense verb ("gross margins
+  were 74.8% and 74.9%", "increased", "declined" and similar) is a reported figure, not guidance, and is no longer read
+  as one. A forward verb is not required, because table-form outlooks ("Gross Margin 83.0% - 84.9%") carry none.
+- **F70, `analyze_position_signals`:** when all six components fail and the price read is a not-found, the tool returns
+  `ok: false`, `TICKER_NOT_FOUND`, not retryable, with the snapshot's not-found message. Before, ok true, PARTIAL, RETRY.
+- **F71, SEC revenue facts on a 10-Q:** a discrete quarter value is labelled with its quarter ("FY2026 Q3"), not the year.
+- **F72, capital structure:** when the maturity ladder is TAGGED, `notLaddered` is empty and the gap uses the laddered
+  amount, so the coverage no longer counts the same debt as both laddered and unladdered.
+- **F74, `extract_funding_capex_schedule`:** "in exchange for up-front payments" and "made/paid ... up-front payments"
+  are reported spending (REPORTED_ACTUAL), not a commitment.
+- **F75 (clean-message half only):** provider request URLs (Yahoo, Alpha Vantage, Finnhub, with a path) are removed from
+  error messages; a bare host in guidance text is kept. `get_peer_valuations` that fails for every ticker names each
+  ticker and its code: "Yahoo quote summary failed for every ticker: AAA: TICKER_NOT_FOUND (...); ...". The classifier
+  merge (one code per failure kind) is a planner call and is not in this release.
+- **F76, `get_option_chain` (Worker only):** a failed expirations lookup keeps its code (RATE_LIMIT, TICKER_NOT_FOUND)
+  instead of turning into a JSON parse error. Python never parsed the error text.
+- **F77, `get_option_chain`:** a `moneyness` or `sort_by` value outside the schema enum is `INPUT_VALIDATION_ERROR`
+  before any fetch. Before, it was echoed as applied and filtered nothing.
+- **F82, `get_historical_put_call_ratio`:** when no observation comes back (any Alpha Vantage failure, an identity
+  mismatch, or no ratios), `dataDate` is null in the payload and the envelope. The Worker envelope's `meta.source` is
+  `alpha_vantage`, as in Python. The status-in-payload contract (ok true, `status: "RATE_LIMIT"`) is unchanged.
+- **F83, `extract_analyst_valuation_methods`:** a decimal broken by a space before a multiple ("37. 1x") is joined
+  before matching, so it reads 37.1x, not 1x.
+- **F86, Thai fund NAV:** a swap price of 0 means not offered and is now null.
+- **F88, earnings tools:** when the 8-K exhibit index cannot be read, `get_latest_earnings_release`,
+  `extract_earnings_metrics`, `extract_guidance` and `extract_management_commentary` no longer treat the 8-K wrapper as
+  the release; they return the existing retryable release-text-unread result. The `get_company_press_releases` half is
+  not in this release: it would add a warning code to that tool (planner call).
+- **F89, SEC news events:** the duplicate key includes the accession number, so two 8-Ks filed the same day are two
+  events.
+- **F90, `get_sec_recent_events`:** a ticker with no SEC CIK reports `sourceStatus.sec` `NOT_ELIGIBLE` with the
+  existing `SOURCE_NOT_ELIGIBLE` warning, as the news tools do since 2.16.0, instead of an unavailable source on every
+  call. This supersedes the 2.16.0 cases that kept this tool's old reporting.
+- **F92, `search_company_news`:** when a source's pool was cut (`truncatedSources` non-empty) and nothing matched, the
+  status is `SOURCE_LIMITED_NOT_FOUND`, not `NOT_FOUND`. The tool has no cursor, so it never advises
+  `RETRY_TRUNCATED_SOURCE`: the next action is `USE_RETURNED_CONTEXT` with a match and `CHECK_OFFICIAL_RELEASES`
+  without. `get_company_news` is unchanged.
+- **F93, Finnhub company news:** the request covers the caller's `start_date` and `end_date`. With only `end_date`, the
+  lookback counts back from it; with neither, from today as before.
+- **Python-side audit (2026-12-13), both runtimes:**
+  - **PY-7 (completes F93):** in `_within_date_window` / `withinDateWindow`, an explicit `start_date` is the lower bound
+    and the lookback is not applied; with only `end_date`, the lookback counts back from it. Before, a window that
+    ended more than 14 days ago still dropped every Finnhub item. This supersedes the two `news.window.search_*` cases
+    in `cases_news_b.py` that pinned the old cut (BR-NWS-213, BR-NWS-248).
+  - **PY-8 (completes F75's clean half):** every failure envelope (`_mcp_failure` / `mcpFailureResult`) and the Yahoo,
+    Finnhub and GlobeNewswire news warnings clean provider request URLs out of their message.
+  - **PY-13 (F70 parity):** a legacy error that carries its own boolean `retryable` puts it in `meta.retryable` and
+    `error.retryable` in both runtimes, as `mcpFailureResult` does with `metaExtra`. Before, Python set only
+    `error.retryable` and the Worker neither.
+- **Python-side audit (2026-12-13), Python only (the Worker already behaved this way):**
+  - **PY-1:** pandas 3 keeps NaN after `df.where(pd.notnull(df), None)`; the three frame readers in fundamentals cast to
+    object first, and every envelope is written with non-finite floats as null and `allow_nan=False`. Before,
+    `get_financial_statement` and `get_earnings_analysis` could return `NaN`, which is not JSON.
+  - **PY-2:** an exception a handler raises becomes a coded failure (TICKER_NOT_FOUND, RATE_LIMIT, PROVIDER_TIMEOUT or
+    PROVIDER_ERROR with the Worker's messages and `retryable`) in the tool wrapper and in grouped routing, as the
+    Worker's `callToolResultInScope`. Before, yfinance's rate-limit error escaped the option tools.
+  - **PY-3:** `extract_sec_filing_fact` routes as the Worker: an unsupported XBRL concept name (`NetIncomeLoss`) is
+    `UNSUPPORTED_XBRL_CONCEPT` with the supported aliases and fact types in meta; a supported concept name maps to its
+    fact type wherever it is given (`fact_name: "Revenues"` is total revenue); with no fact the default is total revenue
+    unless a region is given. Before, both of the first two went to a geographic revenue lookup. A free-text `fact` that
+    is neither a fact type nor a concept name keeps the region-aware default in Python, where the Worker reports
+    "Unsupported fact_type" (planner call, not changed here).
+  - **PY-4:** an SEC archive read of 1 MB or more reads up to the 12M document cap, as the Worker's `edgarReadHtml`;
+    `_SEC_DOCUMENT_READ_MAX_CHARS` moved to `yfmcp/clients/edgar.py`. Before, five call sites stopped at 5 MB.
+  - **PY-5:** companyfacts are cached for 15 minutes, as submissions are (24 hours before), so a new 10-Q or 10-K
+    reaches "latest" the same day.
+  - **PY-6:** an SEC document that is not valid UTF-8 has its bad bytes replaced, as the Worker's decoder does, instead
+    of the whole body being decoded as Latin-1.
+  - **PY-9:** `get_analyst_consensus` with a COMPONENT_FAILED part, and `get_earnings_analysis` with a part that raised,
+    are not cached, so the retry reads them again.
+  - **Low 2 / Low 9:** `ToolCache` and the EDGAR size-bounded caches take a lock when they write and evict;
+    `extract_dilution_bridge`, `extract_capital_structure` and `get_share_count_scenarios` write integral floats as
+    integers, as JSON.stringify does.
+  - **Left as planner calls:** the `get_company_press_releases` half of F88 (PY-14; adds a warning code to that tool),
+    a per-call exhibit-index flag in place of the process-wide one (PY-14), and Python's extra `get_fast_info` call in
+    F70's not-found rule (PY-13 part b).
+- **Not in this release:** the target-period half of F66 (needs a fiscal-calendar rule) and the items above marked as
+  planner calls.
+- **Contract:** no new fields, enum values or warning codes. `UNSUPPORTED_XBRL_CONCEPT` was already the Worker's code and
+  a listed limitation status; Python now returns it too.
+- **Tests:** parity cases in `scripts/parity/cases_audit_402.py` (the Python-side audit's under `audit402py.`); F82 in
+  `cases_providers.py`; F90, F92 and F93 in `cases_news_b.py` (with the cases they supersede updated); F71 in
+  `scripts/test_sec_fact_payloads.py`; F76 in `scripts/test_release_402_worker.py`; the Python-only fixes in
+  `scripts/test_release_402_python.py`.
+- **Rollback:** redeploy 4.0.1.
+
 ## recentUpgradeCount30d Without Rating History (4.0.1)
 
 - **Change:** `get_analyst_consensus` field `recentUpgradeCount30d` is now `null` in the Worker when the provider

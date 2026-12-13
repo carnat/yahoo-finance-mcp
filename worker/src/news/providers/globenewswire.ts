@@ -4,6 +4,7 @@
  */
 
 import { setBounded } from "../../cache.js";
+import { cleanProviderMessage } from "../../response.js";
 import { providerFetch } from "../../request-context.js";
 import { UA } from "../../clients/provider-http.js";
 import { stripHtmlTags } from "../../clients/html.js";
@@ -162,7 +163,7 @@ export async function collectGlobeNewswireEvents(
     } catch (e) {
       warnings.push({
         code: "SOURCE_UNAVAILABLE",
-        message: `GlobeNewswire RSS feed '${feed.name}' unavailable: ${e instanceof Error ? e.message : String(e)}`,
+        message: `GlobeNewswire RSS feed '${feed.name}' unavailable: ${cleanProviderMessage(e instanceof Error ? e.message : String(e))}`,
         severity: "warning",
       });
       continue;
@@ -253,7 +254,7 @@ export async function collectGlobeNewswireEvents(
     } catch (e) {
       warnings.push({
         code: "SOURCE_UNAVAILABLE",
-        message: `GlobeNewswire RSS feed '${feed.name}' parse error: ${e instanceof Error ? e.message : String(e)}`,
+        message: `GlobeNewswire RSS feed '${feed.name}' parse error: ${cleanProviderMessage(e instanceof Error ? e.message : String(e))}`,
         severity: "warning",
       });
     }

@@ -1744,7 +1744,8 @@ export async function comparePeerValuations(tickers: string[], subject: string |
   const markets = results.filter((r): r is { ok: true; m: MarketInputs } => r.ok).map((r) => r.m);
   const errors = results.filter((r): r is { ok: false; error: { ticker: string; code: string; message: string } } => !r.ok).map((r) => r.error);
   if (markets.length === 0) {
-    return JSON.stringify({ error: true, message: `Yahoo quote summary failed for every ticker: ${errors.map((e) => e.message).join("; ")}` });
+    // Each ticker with its code: provider messages with their URLs stripped read "error 429 for;" naming no ticker (4.0.2, F75).
+    return JSON.stringify({ error: true, message: `Yahoo quote summary failed for every ticker: ${errors.map((e) => `${e.ticker}: ${e.code} (${e.message})`).join("; ")}` });
   }
   return JSON.stringify(peerValuations(subject, markets, errors));
 }

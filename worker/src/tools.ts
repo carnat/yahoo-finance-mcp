@@ -1,4 +1,4 @@
-import { mcpSuccessFromValue, mcpSuccessResult, mcpFailure, mcpFailureResult, type McpSuccessOptions, type ToolResult, ErrorCode, envelopeV2Enabled, getBuildVersion, getServerVersion, getWorkerVar } from "./response.js";
+import { mcpSuccessFromValue, mcpSuccessResult, mcpFailure, mcpFailureResult, type McpSuccessOptions, type ToolResult, ErrorCode, cleanProviderMessage, envelopeV2Enabled, getBuildVersion, getServerVersion, getWorkerVar } from "./response.js";
 import { FILING_PERIOD_HELP, parseFilingPeriod } from "./sec-facts.js";
 import { TICKER_CAPS } from "./tool-catalog.js";
 import { withCacheScope, currentRequestFacts, budgetRefusalCount, SUBREQUEST_BUDGET, SUBREQUEST_LIMIT } from "./request-context.js";
@@ -280,7 +280,7 @@ function legacyToolFailure(raw: string): { code: string; message: string } | nul
           : lower.includes("timeout") || lower.includes("timed out")
             ? ErrorCode.PROVIDER_TIMEOUT
             : ErrorCode.PROVIDER_ERROR;
-  return { code, message: text };
+  return { code, message: cleanProviderMessage(text) };
 }
 
 const SEC_XBRL_CONCEPT_ALIASES: Record<string, string> = {
@@ -375,13 +375,20 @@ const TOOL_RELIABILITY_STATUS: Record<string, ToolReliabilityStatus> = {
   },
 };
 
+/** Tools whose meta.source names the provider they read, as Python's envelope does (4.0.2, F82). */
+const TOOL_META_SOURCE: Record<string, string> = {
+  get_historical_put_call_ratio: "alpha_vantage",
+};
+
 /**
- * Success-envelope options for a tool: its status table entry in meta.
+ * Success-envelope options for a tool: its status table entry and source in meta.
  */
 function successOptions(name: string): McpSuccessOptions {
   const status = TOOL_RELIABILITY_STATUS[name];
+  const source = TOOL_META_SOURCE[name];
   return {
     ...(status ? { metaExtra: { ...status } } : {}),
+    ...(source ? { source } : {}),
   };
 }
 
@@ -847,7 +854,9 @@ const TOOL_HANDLERS: ReadonlyMap<string, ToolHandler> = new Map<string, ToolHand
       );
     }
     if (args.fact_type != null || args.region != null || args.fact_name == null || args.fact != null || mappedFact != null) {
-      const fact = mappedFact ?? str(args.fact_type ?? args.fact, args.region != null ? "geographic_revenue" : "total_revenue");
+      const requestedFact = mappedFact ?? str(args.fact_type ?? args.fact, args.region != null ? "geographic_revenue" : "total_revenue");
+      // 4.0.2 (F64): a region narrows revenue to that region; total revenue for a regional request is a wrong answer.
+      const fact = args.region != null && requestedFact === "total_revenue" ? "geographic_revenue" : requestedFact;
       const raw = await getFilingData(
         str(args.ticker),
         fact,

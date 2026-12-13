@@ -432,6 +432,11 @@ function freshness(dataDate: string | null, asOfDate: string): RecordValue {
   return { asOfDate, dataDate, calendarDaysFromAsOf: days, timezone: TIMEZONE };
 }
 
+/** The SEC Thailand API sends a swap price of 0 when the class offers no switching: that is no price (4.0.2, F86). */
+export function offeredSwapPrice(value: unknown): unknown {
+  return typeof value === "number" && value === 0 ? null : value ?? null;
+}
+
 function navPayload(
   identity: FundIdentity,
   rows: RecordValue[],
@@ -452,8 +457,8 @@ function navPayload(
     freshness: freshness(dataDate, asOfDate),
     nav: latest ? {
       navDate: latest.nav_date, netAsset: latest.net_asset, lastValue: latest.last_val,
-      sellPrice: latest.sell_price, buyPrice: latest.buy_price, sellSwapPrice: latest.sell_swap_price,
-      buySwapPrice: latest.buy_swap_price, lastUpdatedAt: latest.last_upd_date,
+      sellPrice: latest.sell_price, buyPrice: latest.buy_price, sellSwapPrice: offeredSwapPrice(latest.sell_swap_price),
+      buySwapPrice: offeredSwapPrice(latest.buy_swap_price), lastUpdatedAt: latest.last_upd_date,
     } : null,
     nextCursor,
     hasMore: Boolean(nextCursor),

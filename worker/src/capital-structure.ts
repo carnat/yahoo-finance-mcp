@@ -2681,10 +2681,13 @@ export function capitalStructure(input: CapitalStructureInput): Record<string, u
   };
   // No instrument carries its own maturity but the filing tags the principal ladder: the ladder is what is placed,
   // and coverage at carrying amounts cannot be measured, so it is null, not 0 (2.26.5, F54: AAPL's 10-K).
-  if (ladderedAny === 0 && ladder.length > 0) {
+  const taggedLadderPlaces = ladderedAny === 0 && ladder.length > 0;
+  if (taggedLadderPlaces) {
     ladderCoverage.ladderedAmount = ladder.reduce((sum, r) => sum + r.amount, 0);
     ladderCoverage.ladderedAmountBasis = "TAGGED";
     ladderCoverage.coveragePct = null;
+    // The tagged ladder places these instruments' principal, so none is "not laddered" (4.0.2, F72).
+    ladderCoverage.notLaddered = [];
   }
   // When an outstanding instrument has no maturity and the filing tags no maturity ladder of its own.
   if (unplaced.length > 0 && ladder.length === 0) {
@@ -2769,9 +2772,10 @@ export function capitalStructure(input: CapitalStructureInput): Record<string, u
   }
   // What separates the ladder from total debt: rows it cannot place, and rows whose amounts do not add up to it.
   if (debtValue != null) {
-    const unplacedTotal = unplaced.reduce((sum, u) => sum + (u.amount as number), 0);
+    const unplacedTotal = ladderCoverage.notLaddered.reduce((sum, u) => sum + (u.amount as number), 0);
     (ladderCoverage as Record<string, unknown>).gap = {
-      amount: debtValue - laddered,
+      // Against the tagged ladder when that is what places the debt (4.0.2, F72), else carrying amounts.
+      amount: debtValue - (ladderCoverage.ladderedAmountBasis === "TAGGED" ? (ladderCoverage.ladderedAmount as number) : laddered),
       inNotLaddered: unplacedTotal,
       inReconciliationDifference: instrumentReconciliation.status === "NOT_RECONCILED" ? instrumentReconciliation.difference : null,
     };
@@ -2856,6 +2860,7 @@ const TARGET_TO = new RegExp(`(?:price target|target price|\\bPT\\b|price object
 const PERIOD_RE = /\b(?:FY|CY|F)\s?'?\d{2,4}E?\b|\b[12]H\s?'?\d{2,4}E?\b|\b(?:19|20)\d\dE?\b|\bNTM\b|\bnext[- ]twelve[- ]months\b|\bforward\b/gi;
 const METRIC = "(EV\\s?\\/\\s?EBITDA|EV\\s?\\/\\s?sales|EV\\s?\\/\\s?revenue|EV\\s?\\/\\s?EBIT|P\\s?\\/\\s?E|price[- ]to[- ]earnings|price[- ]to[- ]sales|EBITDA|EBIT|sales|revenue|earnings|EPS|free cash flow|FCF|gross profit|book value|NAV)";
 const MULTIPLE_FIRST = new RegExp(`\\b(\\d{1,3}(?:\\.\\d+)?)\\s?(?:x|times)\\b([^.;]{0,40}?)\\b${METRIC}\\b`, "gi");
+const BROKEN_MULTIPLE_DECIMAL_RE = /\b(\d{1,3})\.\s+(\d+\s?(?:x|times)\b)/gi;
 const NOT_A_MULTIPLE_RE = /\b(?:than|grew|growth|increase[sd]?|faster|more)\b/i;
 const METRIC_FIRST = new RegExp(`\\b${METRIC}(?:\\s+multiple)?\\s+(?:of|at)\\s+(?:about\\s+|roughly\\s+|approximately\\s+|~)?(\\d{1,3}(?:\\.\\d+)?)\\s?(?:x|times)\\b([^.;]{0,30})`, "gi");
 
@@ -2921,8 +2926,10 @@ function sentenceMethods(sentence: string): Record<string, unknown>[] {
     const evWindow = /\bEV\b|enterprise value/i.test(window) || norm.enterpriseValue;
     out.push({ method: "multiple", multiple, metric: norm.metric, enterpriseValue: evWindow, periods: periods(window) });
   };
-  for (const m of sentence.matchAll(MULTIPLE_FIRST)) addMultiple(m[1], m[3], `${m[2]} ${m[3]}`);
-  for (const m of sentence.matchAll(METRIC_FIRST)) addMultiple(m[2], m[1], `${m[1]} ${m[3]}`);
+  // A decimal broken by a space ("37. 1x") is one number, not a multiple of 1 (4.0.2, F83).
+  const joined = sentence.replace(BROKEN_MULTIPLE_DECIMAL_RE, "$1.$2");
+  for (const m of joined.matchAll(MULTIPLE_FIRST)) addMultiple(m[1], m[3], `${m[2]} ${m[3]}`);
+  for (const m of joined.matchAll(METRIC_FIRST)) addMultiple(m[2], m[1], `${m[1]} ${m[3]}`);
   if (/\bdiscounted cash[- ]flow\b|\bDCF\b/i.test(sentence)) {
     out.push({
       method: "DCF",

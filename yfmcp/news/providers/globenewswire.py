@@ -14,6 +14,7 @@ import urllib.request as _urlrequest
 import xml.etree.ElementTree as _ET
 
 from yfmcp import url_policy as _url_policy
+from yfmcp.envelope import _clean_provider_message
 from yfmcp.cache import _tool_cache
 from yfmcp.cache import TTL_NEWS
 from yfmcp.util import _parse_rss_date
@@ -222,7 +223,7 @@ async def _collect_globenewswire_events(
             except Exception as exc:
                 warnings.append({
                     "code": "SOURCE_UNAVAILABLE",
-                    "message": f"GlobeNewswire RSS feed '{feed_name}' unavailable: {exc}",
+                    "message": f"GlobeNewswire RSS feed '{feed_name}' unavailable: {_clean_provider_message(str(exc))}",
                     "severity": "warning",
                 })
                 continue
@@ -237,7 +238,7 @@ async def _collect_globenewswire_events(
         except Exception as exc:
             warnings.append({
                 "code": "SOURCE_UNAVAILABLE",
-                "message": f"GlobeNewswire RSS feed '{feed_name}' parse error: {exc}",
+                "message": f"GlobeNewswire RSS feed '{feed_name}' parse error: {_clean_provider_message(str(exc))}",
                 "severity": "warning",
             })
             continue

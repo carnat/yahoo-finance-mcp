@@ -235,7 +235,8 @@ function buildSecEventItem(
     url = "";
     warnings.push({ code: "SEC_URL_INVALID", message: "SEC event URL missing or invalid SEC Archives URL.", severity: "warning" });
   }
-  const duplicateGroupId = makeDupGroupId(ticker, `${filingType} filed`, publishedAt, issuer);
+  // Each filing is its own event: two 8-Ks filed the same day are not duplicates, so the accession is in the key (4.0.2, F89).
+  const duplicateGroupId = makeDupGroupId(ticker, `${filingType} filed${accessionNumber ? ` ${accessionNumber}` : ""}`, publishedAt, issuer);
   if (!duplicateGroupId) {
     warnings.push({ code: "DEDUPE_WEAK_KEY", message: "Weak dedupe key for at least one item.", severity: "warning" });
   }

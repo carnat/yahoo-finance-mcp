@@ -8,6 +8,7 @@ server.py re-imports all public names from this module so that
 import copy
 import datetime
 import json
+import math
 import os
 import re
 from typing import NotRequired, TypedDict
@@ -85,6 +86,22 @@ class McpResponse(TypedDict):
     error: ErrorDetail | None
 
 
+def _json_safe(value: object) -> object:
+    """NaN and infinities as None, recursively (4.0.2, PY-1): JSON has no NaN, and the Worker's JSON.stringify writes null."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def _dumps(value: object) -> str:
+    """json.dumps for a tool response: never writes NaN or Infinity (4.0.2, PY-1)."""
+    return json.dumps(_json_safe(value), allow_nan=False)
+
+
 # ---------------------------------------------------------------------------
 # McpResponse helpers
 # ---------------------------------------------------------------------------
@@ -101,8 +118,8 @@ def _mcp_success(
     warnings: list[object] | None = None,
 ) -> str:
     if not _ENVELOPE_V2:
-        return data if isinstance(data, str) else json.dumps(data)
-    return json.dumps({
+        return data if isinstance(data, str) else _dumps(data)
+    return _dumps({
         "ok": True,
         "data": data if not isinstance(data, str) else json.loads(data),
         "meta": _base_meta(
@@ -165,6 +182,8 @@ def _mcp_failure(
     data_date: str | None = None,
     meta_extra: dict | None = None,
 ) -> str:
+    # Provider request URLs never reach callers, whichever path built the failure (4.0.2, PY-8).
+    message = _clean_provider_message(message) if isinstance(message, str) else message
     error_payload = {
         "code": code,
         "message": message,
@@ -203,8 +222,8 @@ def _mcp_failure(
             ret["fallbackSuggested"] = error_payload["fallbackSuggested"]
         if "retryable" in error_payload:
             ret["retryable"] = error_payload["retryable"]
-        return json.dumps(ret)
-    return json.dumps(payload)
+        return _dumps(ret)
+    return _dumps(payload)
 
 
 import re
@@ -501,10 +520,10 @@ def _wrap_envelope_v2(
         if diagnostics is not None:
             resp["diagnostics"] = diagnostics
 
-        return json.dumps(resp)
+        return _dumps(resp)
 
     enriched_data = _enrich_facts(data)
-    return json.dumps({
+    return _dumps({
         "ok": True,
         "data": enriched_data,
         "error": None,
@@ -533,6 +552,20 @@ _LEGACY_ERROR_FIELDS = (
 )
 
 
+# A data provider's request URL (Yahoo, Alpha Vantage, Finnhub) is not for callers: it can carry an API key, and it
+# buries the error text (4.0.2, F75 messages). SEC document URLs are public and stay.
+_PROVIDER_URL_RE = re.compile(r"https?://(?:[a-z0-9-]+\.)*(?:yahoo\.com|alphavantage\.co|finnhub\.io)(?::\d+)?[/?#]\S+", re.I)
+
+
+def _clean_provider_message(message: str) -> str:
+    """The Worker's cleanProviderMessage (4.0.2, F75): the message without provider request URLs."""
+    if not _PROVIDER_URL_RE.search(message):
+        return message
+    cleaned = re.sub(r"\s+([;,.])", r"\1", re.sub(r"\s+", " ", _PROVIDER_URL_RE.sub(" ", message))).strip()
+    cleaned = re.sub(r"[\s:]+$", "", cleaned)
+    return cleaned or "The upstream data provider request failed."
+
+
 def _classify_error_message(message: str) -> tuple[str, bool] | None:
     """(code, retryable) for an error payload that carries only a message: a provider
     429 is a retryable RATE_LIMIT and a timeout a retryable PROVIDER_TIMEOUT, as the
@@ -543,6 +576,28 @@ def _classify_error_message(message: str) -> tuple[str, bool] | None:
     if "timeout" in lower or "timed out" in lower:
         return ErrorCode.PROVIDER_TIMEOUT, True
     return None
+
+
+def _thrown_error_failure(tool: str, exc: BaseException) -> str:
+    """Failure envelope for an exception a handler raised (4.0.2, PY-2), as the Worker's callToolResultInScope maps it."""
+    raw_message = str(exc)
+    lower = f"{type(exc).__name__} {raw_message}".lower()
+    status = getattr(exc, "status", None)
+    if status is None:
+        status = getattr(exc, "code", None)
+    if "unknown tool" in lower or "unknown grouped tool" in lower:
+        return _mcp_failure(tool, ErrorCode.INPUT_VALIDATION_ERROR, "Unknown tool name.")
+    if "ticker_not_found" in lower or "api error 404" in lower or "no data found for ticker" in lower:
+        return _mcp_failure(tool, ErrorCode.TICKER_NOT_FOUND, "No provider data was found for the requested ticker.",
+                            meta_extra={"retryable": False})
+    if status == 429 or "rate limit" in lower or "rate_limit" in lower or _HTTP_429_PATTERN.search(lower):
+        return _mcp_failure(tool, ErrorCode.RATE_LIMIT, "The upstream data provider rate limit was reached. Retry later.",
+                            meta_extra={"retryable": True})
+    if "timeout" in lower or "timed out" in lower or "abort" in lower:
+        return _mcp_failure(tool, ErrorCode.PROVIDER_TIMEOUT, "The upstream data provider timed out. Retry this request.",
+                            meta_extra={"retryable": True})
+    return _mcp_failure(tool, ErrorCode.PROVIDER_ERROR, "The upstream data provider request failed.",
+                        meta_extra={"retryable": False})
 
 
 def _legacy_text_failure(tool: str, text: str) -> str | None:
@@ -566,7 +621,7 @@ def _legacy_text_failure(tool: str, text: str) -> str | None:
         code = ErrorCode.PROVIDER_TIMEOUT
     else:
         code = ErrorCode.PROVIDER_ERROR
-    return _mcp_failure(tool, code, text)
+    return _mcp_failure(tool, code, _clean_provider_message(text))
 
 
 def _success_meta(tool: str, **kwargs) -> dict:
@@ -601,7 +656,7 @@ def _envelope_tool_result(tool: str, result: object) -> object:
         failure = _legacy_text_failure(tool, parsed)
         if failure is not None:
             return failure
-        return json.dumps({"ok": True, "data": parsed, "meta": _success_meta(tool), "error": None})
+        return _dumps({"ok": True, "data": parsed, "meta": _success_meta(tool), "error": None})
     if isinstance(parsed, dict):
         if isinstance(parsed.get("ok"), bool) and ("data" in parsed or "error" in parsed):
             inner_meta = parsed.get("meta") if isinstance(parsed.get("meta"), dict) else {}
@@ -619,7 +674,7 @@ def _envelope_tool_result(tool: str, result: object) -> object:
                     existing = parsed["meta"].get("warnings")
                     parsed["meta"]["warnings"] = [*(existing if isinstance(existing, list) else []), *payload_warnings]
                 parsed["data"] = _confidence_levels(tool, _enrich_facts(parsed.get("data")))
-            return json.dumps(parsed)
+            return _dumps(parsed)
         if parsed.get("error") is True:
             meta_extra: dict = {}
             error_extra = {k: parsed[k] for k in _LEGACY_ERROR_FIELDS if k in parsed}
@@ -627,10 +682,14 @@ def _envelope_tool_result(tool: str, result: object) -> object:
                 meta_extra["error_extra"] = error_extra
             if "diagnostics" in parsed:
                 meta_extra["diagnostics"] = parsed["diagnostics"]
-            message = str(parsed.get("message") or "Tool returned a legacy error without details.")
+            message = _clean_provider_message(str(parsed.get("message") or "Tool returned a legacy error without details."))
             classified = None if parsed.get("code") else _classify_error_message(message)
             if classified is not None:
                 meta_extra["retryable"] = classified[1]
+            elif isinstance(parsed.get("retryable"), bool):
+                # A handler's own retryable lands in meta as well as error, as the Worker's mcpFailureResult puts
+                # metaExtra in both (4.0.2, PY-13: F70's TICKER_NOT_FOUND carried error.retryable only).
+                meta_extra["retryable"] = parsed["retryable"]
             return _mcp_failure(
                 tool,
                 str(parsed.get("code") or (classified[0] if classified else ErrorCode.PROVIDER_ERROR)),
@@ -642,7 +701,7 @@ def _envelope_tool_result(tool: str, result: object) -> object:
     meta = _success_meta(tool, data_date=_payload_data_date(parsed))
     if payload_warnings:
         meta["warnings"] = [*meta.get("warnings", []), *payload_warnings]
-    return json.dumps({"ok": True, "data": data, "meta": meta, "error": None})
+    return _dumps({"ok": True, "data": data, "meta": meta, "error": None})
 
 
 def _budget_guarded_result(tool: str, result: object, *, refusals: int, exhausted: bool) -> object:
@@ -668,13 +727,13 @@ def _budget_guarded_result(tool: str, result: object, *, refusals: int, exhauste
             meta_extra={"retryable": True, "recoveryAction": "RETRY_LATER"},
         ))
         if not isinstance(value, dict):
-            return json.dumps(value)
+            return _dumps(value)
     if not exhausted:
-        return json.dumps(value)
+        return _dumps(value)
     meta = value.get("meta")
     warnings = meta.get("warnings") if isinstance(meta, dict) else None
     if not isinstance(warnings, list):
-        return json.dumps(value) if refusals > 0 else result
+        return _dumps(value) if refusals > 0 else result
     if not any(isinstance(w, dict) and w.get("code") == SUBREQUEST_BUDGET_WARNING["code"] for w in warnings):
         meta["warnings"] = [*warnings, dict(SUBREQUEST_BUDGET_WARNING)]
-    return json.dumps(value)
+    return _dumps(value)

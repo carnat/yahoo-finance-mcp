@@ -23,7 +23,6 @@ import { guidanceRanges, type ReleaseMetricName, releaseTextMetric } from "./ext
 import {
   resolveCikForTicker,
   edgarGetJson,
-  resolveEx991Url,
   resolveEx991UrlRead,
   edgarGetHtml,
   edgarReadHtml,
@@ -1395,11 +1394,12 @@ function releaseTextUnreadWarning(url: string | null, source: "SEC" | "public" =
  */
 async function readEarningsPeriodFromSource(
   src: Record<string, unknown>,
-  resolved?: { url: string; sourceType: string },
+  resolved?: { url: string; sourceType: string; indexFailed?: boolean },
 ): Promise<{ info: EarningsPeriodInfo; readFailed: boolean; url: string }> {
   const content = resolved ?? await resolveEarningsContentSource(src);
   const unresolved: EarningsPeriodInfo = { period: null, periodStatus: "UNRESOLVED", periodEvidence: null };
   if (!content.url) return { info: unresolved, readFailed: false, url: content.url };
+  if (content.indexFailed) return { info: unresolved, readFailed: true, url: content.url };
   let html: string | null;
   let readFailed: boolean;
   if (content.url.startsWith(SEC_ARCHIVES_PREFIX)) {
@@ -1563,7 +1563,7 @@ export function sentenceForTopic(text: string, topic: string): { excerpt: string
   return best ? { excerpt: best.excerpt, matchedTerms: best.matchedTerms } : null;
 }
 
-async function resolveEarningsContentSource(src: Record<string, unknown>): Promise<{ url: string; sourceType: string }> {
+async function resolveEarningsContentSource(src: Record<string, unknown>): Promise<{ url: string; sourceType: string; indexFailed?: boolean }> {
   const srcUrl = String(src.url ?? "");
   const sourceType = String(src.sourceType ?? "company_ir");
   if (!srcUrl.startsWith(SEC_ARCHIVES_PREFIX)) return { url: srcUrl, sourceType };
@@ -1572,8 +1572,10 @@ async function resolveEarningsContentSource(src: Record<string, unknown>): Promi
   const cikInt = parseInt(String(src.cikPadded ?? "0"), 10);
   if (!accessionNumber || !cikInt) return { url: srcUrl, sourceType };
 
-  const ex991 = await resolveEx991Url(cikInt, accessionNumber);
-  return ex991 ? { url: ex991, sourceType: "sec_8k_ex991" } : { url: srcUrl, sourceType };
+  // An exhibit index that could not be read does not say the 8-K has no EX-99.1: the wrapper is not the release (4.0.2, F88).
+  const ex991 = await resolveEx991UrlRead(cikInt, accessionNumber).catch(() => ({ url: null, indexFailed: false }));
+  if (ex991.url) return { url: ex991.url, sourceType: "sec_8k_ex991" };
+  return ex991.indexFailed ? { url: srcUrl, sourceType, indexFailed: true } : { url: srcUrl, sourceType };
 }
 
 /** Parse inline XBRL (iXBRL) numeric tags from an HTML document.
@@ -2049,13 +2051,16 @@ export async function extractEarningsMetrics(
     // Resolve EX-99.1 exhibit URL — the actual earnings press release document.
     // Modern 8-Ks put financial details in EX-99.1, not in the primary 8-K wrapper.
     let contentUrl = srcUrl;
+    let indexFailed = false;
     if (srcAccession && cikInt) {
-      const ex991 = await resolveEx991Url(cikInt, srcAccession);
-      if (ex991) contentUrl = ex991;
+      const ex991 = await resolveEx991UrlRead(cikInt, srcAccession).catch(() => ({ url: null, indexFailed: false }));
+      if (ex991.url) contentUrl = ex991.url;
+      indexFailed = !ex991.url && ex991.indexFailed;
     }
     const contentSourceType = contentUrl !== srcUrl ? "sec_8k_ex991" : "sec_8k";
 
-    const contentRead = await edgarReadHtml(contentUrl, 5_000_000);
+    // An exhibit index that was not read leaves the release unread, not the 8-K wrapper read in its place (4.0.2, F88).
+    const contentRead = indexFailed ? { text: null, failed: true } : await edgarReadHtml(contentUrl, 5_000_000);
     const html = contentRead.text;
     if (!html && contentRead.failed) warnings.push(releaseTextUnreadWarning(contentUrl));
     if (html) {
@@ -2205,7 +2210,7 @@ export async function extractGuidance(ticker: string, period = "latest"): Promis
   if (!srcUrl.startsWith(SEC_ARCHIVES_PREFIX)) {
     return notRead("RELEASE_NOT_RESOLVED", "No SEC earnings release was resolved, so guidance was not read.", false);
   }
-  const html = await edgarGetHtml(srcUrl, 5_000_000);
+  const html = content.indexFailed ? null : await edgarGetHtml(srcUrl, 5_000_000);
   if (!html) return notRead("RELEASE_TEXT_NOT_AVAILABLE", `The earnings release ${srcUrl} could not be read from SEC; retry.`, true);
   const text = _stripHtmlTagsIdx(_sanitizeFilingHtml(html));
   // "revenue guidance of $X to $Y" and "expects revenue between $X and $Y" (extraction-rules.ts).
@@ -2315,7 +2320,10 @@ export async function extractManagementCommentary(
   const sourceType = content.sourceType;
   let text = "";
   const warnings: Record<string, unknown>[] = [];
-  if (srcUrl.startsWith(SEC_ARCHIVES_PREFIX)) {
+  if (srcUrl.startsWith(SEC_ARCHIVES_PREFIX) && content.indexFailed) {
+    // The exhibit index was not read: the 8-K wrapper is not the release (4.0.2, F88).
+    warnings.push(releaseTextUnreadWarning(srcUrl));
+  } else if (srcUrl.startsWith(SEC_ARCHIVES_PREFIX)) {
     const read = await edgarReadHtml(srcUrl, 5_000_000);
     text = _stripHtmlTagsIdx(_sanitizeFilingHtml(read.text ?? ""));
     // A failed read is not a 404 or an empty page: only the failure is reported (3.9.0).

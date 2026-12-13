@@ -138,7 +138,7 @@ class TestEdgarHtmlCache(unittest.TestCase):
     def test_entries_expire(self) -> None:
         with patch.object(edgar, "_fetch_edgar_html", side_effect=self._slow_fetch()):
             asyncio.run(edgar._edgar_get_html(ARCHIVE_URL))
-            key = (ARCHIVE_URL, 5_000_000)
+            key = (ARCHIVE_URL, edgar._SEC_DOCUMENT_READ_MAX_CHARS + 1)  # a 5 MB filing read reads to the cap (4.0.2, PY-4)
             text, stored_at = edgar._EDGAR_HTML_CACHE[key]
             edgar._EDGAR_HTML_CACHE[key] = (text, stored_at - edgar._EDGAR_HTML_TTL - 1)
             asyncio.run(edgar._edgar_get_html(ARCHIVE_URL))

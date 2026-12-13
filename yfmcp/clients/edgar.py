@@ -48,12 +48,17 @@ _EDGAR_FACTS_CACHE_MAX = 16
 _EDGAR_SUBS_CACHE_MAX = 256
 
 
+# Tool calls run in their own threads; two evictions at once could both take the same oldest key (KeyError) (4.0.2, Low 2).
+_BOUNDED_SET_LOCK = threading.Lock()
+
+
 def _bounded_set(cache: dict, key, value, max_entries: int) -> None:
     """Set key last in insertion order and drop the oldest entries past max_entries."""
-    cache.pop(key, None)
-    cache[key] = value
-    while len(cache) > max_entries:
-        del cache[next(iter(cache))]
+    with _BOUNDED_SET_LOCK:
+        cache.pop(key, None)
+        cache[key] = value
+        while len(cache) > max_entries:
+            del cache[next(iter(cache))]
 
 # Ticker -> CIK fixtures, read after SEC's ticker index and before the EDGAR atom lookup. Empty in production:
 # only tests fill it (patch.dict), 2.13.0 R4 Q4. The smoke table it replaces was a production fallback.
@@ -65,6 +70,12 @@ _TEST_TICKER_CIK_FIXTURES: dict[str, str] = {}
 _EDGAR_TICKERS: dict[str, int] | None = None
 _EDGAR_TICKERS_LOADED_AT: float = 0.0
 _EDGAR_TTL = 24 * 3600  # 24h
+# companyfacts expire after 15 minutes, as submissions do, so a new 10-Q or 10-K shows up in "latest" the same day
+# (4.0.2, PY-5); the Worker reads companyfacts fresh.
+_EDGAR_FACTS_TTL = 15 * 60
+# The longest SEC filing document read, in characters (the Worker's SEC_DOCUMENT_READ_MAX_CHARS). Moved here from
+# tools/sec.py in 4.0.2 so every archive read of 1 MB or more is read this far, as the Worker's edgarReadHtml does.
+_SEC_DOCUMENT_READ_MAX_CHARS = 12_000_000
 
 # In-process cache for EDGAR company facts (keyed by zero-padded CIK).
 _EDGAR_FACTS_CACHE: dict[str, tuple[dict, float]] = {}
@@ -141,10 +152,10 @@ async def _edgar_get(url: str) -> dict:
 
 
 async def _edgar_get_company_facts(cik_padded: str) -> dict | None:
-    """Fetch the EDGAR XBRL company-facts JSON for a CIK, with 24 h in-process caching."""
+    """Fetch the EDGAR XBRL company-facts JSON for a CIK, with 15-minute in-process caching (24 h before 4.0.2)."""
     now = time.monotonic()
     cached_entry = _EDGAR_FACTS_CACHE.get(cik_padded)
-    if cached_entry is not None and (now - cached_entry[1]) < _EDGAR_TTL:
+    if cached_entry is not None and (now - cached_entry[1]) < _EDGAR_FACTS_TTL:
         return cached_entry[0]
     try:
         data = await _edgar_get(sec_company_facts_url(cik_padded))
@@ -312,10 +323,9 @@ def _fetch_edgar_html_status(url: str, max_bytes: int) -> tuple[str | None, int 
     try:
         with _url_policy.urlopen(req, timeout=30) as resp:  # noqa: S310
             raw = resp.read(max_bytes)
-        try:
-            return raw.decode("utf-8"), None
-        except UnicodeDecodeError:
-            return raw.decode("latin-1", errors="replace"), None
+        # Bad bytes are replaced, as the Worker's TextDecoder does; a Latin-1 decode of the whole body turned every
+        # curly quote and dash into mojibake when the byte cap cut a multibyte character (4.0.2, PY-6).
+        return raw.decode("utf-8", errors="replace"), None
     except _urlerr.HTTPError as e:
         return None, e.code
     except Exception:
@@ -390,6 +400,10 @@ async def _edgar_get_html(url: str, max_bytes: int = 5_000_000) -> str | None:
     if not url.startswith(_EDGAR_ARCHIVE_PREFIX):
         text = await asyncio.get_running_loop().run_in_executor(None, _url_policy.in_context(_fetch_edgar_html, url, max_bytes))
     else:
+        # A filing-document read (1 MB or more) reads up to the document cap, as the Worker's edgarReadHtml does; a
+        # 5 MB read lost the later tables of large inline-XBRL 10-Ks and missed the cached full read (4.0.2, PY-4).
+        if max_bytes >= 1_000_000:
+            max_bytes = max(max_bytes, _SEC_DOCUMENT_READ_MAX_CHARS + 1)
         text = await _cached_archive_read((url, max_bytes), _fetch_edgar_html, url, max_bytes)
     if text is not None:
         _record_read_failure(_EDGAR_HTML_READ_FAILED, url, False)

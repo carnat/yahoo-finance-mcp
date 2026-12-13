@@ -34,7 +34,7 @@ except ImportError as exc:  # Q8: no 1.x fallback; fail loudly with the supporte
 
 from yfmcp.build_info import BUILD_VERSION
 from yfmcp import url_policy
-from yfmcp.envelope import _budget_guarded_result, _envelope_tool_result
+from yfmcp.envelope import _budget_guarded_result, _envelope_tool_result, _thrown_error_failure
 from yfmcp.validation import TICKER_CAPS, validate_tool_args
 
 _READ_ONLY_ANNOTATION_VALUES = {
@@ -88,7 +88,12 @@ def _offload_to_thread(fn: Callable[..., Any], tool_name: str) -> Callable[..., 
             if gate_failure is not None:
                 result = _envelope_tool_result(tool_name, gate_failure)
             else:
-                result = _envelope_tool_result(tool_name, asyncio.run(fn(*args, **kwargs)))
+                try:
+                    raw = asyncio.run(fn(*args, **kwargs))
+                except Exception as exc:  # noqa: BLE001 - a thrown error is a coded failure, as in the Worker (4.0.2, PY-2)
+                    result = _thrown_error_failure(tool_name, exc)
+                else:
+                    result = _envelope_tool_result(tool_name, raw)
             return _budget_guarded_result(
                 tool_name,
                 result,

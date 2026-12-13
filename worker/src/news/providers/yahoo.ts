@@ -4,6 +4,7 @@
  */
 
 import { enc, yGet } from "../../clients/yahoo.js";
+import { cleanProviderMessage } from "../../response.js";
 import { _str } from "../../util.js";
 import { type NewsCompanyIdentity } from "../identity.js";
 import {
@@ -303,7 +304,7 @@ export async function collectYahooEvents(
       warnings.push(...w);
     }
   } catch (e) {
-    warnings.push({ code: "SOURCE_UNAVAILABLE", message: `Yahoo Finance source unavailable: ${e instanceof Error ? e.message : String(e)}`, severity: "warning" });
+    warnings.push({ code: "SOURCE_UNAVAILABLE", message: `Yahoo Finance source unavailable: ${cleanProviderMessage(e instanceof Error ? e.message : String(e))}`, severity: "warning" });
     return { items: [], warnings, used: false, diagnostics };
   }
   accepted.sort((a, b) => a.rank - b.rank || _str(b.item.publishedAt).localeCompare(_str(a.item.publishedAt)));

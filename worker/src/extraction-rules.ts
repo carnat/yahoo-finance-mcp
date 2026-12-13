@@ -170,7 +170,9 @@ const RANGE_SEP = "\\s*(?:to|and|-|\\u2013|\\u2014)\\s*";
 const REVENUE_FIRST_RE = new RegExp(`\\brevenues?\\s+(?:guidance|outlook|forecast)\\b[^$.]{0,40}\\$\\s*${AMOUNT}${RANGE_SEP}\\$?\\s*${AMOUNT}`, "i");
 // "expects revenue between $X and $Y" / "guidance: revenue of $X to $Y" / "expectations for revenue of $X to $Y" (ASTS)
 const KEYWORD_FIRST_RE = new RegExp(`(?:expects|expectations?|guidance|outlook)[^.\\n]{0,120}revenue[^$]{0,25}\\$?\\s*${AMOUNT}${RANGE_SEP}\\$?\\s*${AMOUNT}`, "i");
-const GROSS_MARGIN_RE = /gross margin[^0-9]{0,20}([0-9]{1,2}(?:\.[0-9]+)?)\s*%\s*(?:to|and|-|–|—)\s*([0-9]{1,2}(?:\.[0-9]+)?)\s*%/i;
+// A reported margin is not guidance (4.0.2, F66: NVDA's "GAAP and non-GAAP gross margins were 74.8% and 74.9%").
+const PAST_MARGIN = "(?![^0-9]{0,20}\\b(?:was|were|came in|increased|decreased|expanded|contracted|improved|declined|rose|fell)\\b)";
+const GROSS_MARGIN_RE = new RegExp(`gross margin${PAST_MARGIN}[^0-9]{0,20}([0-9]{1,2}(?:\\.[0-9]+)?)\\s*%\\s*(?:to|and|-|\u2013|\u2014)\\s*([0-9]{1,2}(?:\\.[0-9]+)?)\\s*%`, "i");
 // "net income per share" is EPS too (2.5.10, LITE: "Non-GAAP diluted net income per share of $4.05 to $4.35").
 const EPS_RE = /(?:expects|guidance|outlook)[^.\n]{0,120}(?:eps|earnings per share|net (?:income|earnings|loss) per share)[^$]{0,25}\$?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:to|and|-|–|—)\s*\$?\s*([0-9]+(?:\.[0-9]+)?)/i;
 // Metric first, forward verb after it (2.5.9, COHR): "Revenue for the first

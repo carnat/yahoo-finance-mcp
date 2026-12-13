@@ -432,6 +432,8 @@ def _position_case(name: str, select, *, ticker="TST", ids=("Q14-N3",), via: str
     def py():
         async def call():
             stubs = {k: AsyncMock(return_value=json.dumps(v)) for k, v in payloads.items()}
+            # When all six fail, Python asks the quote whether the ticker exists (4.0.2, F70); here it fails as in an outage.
+            stubs.setdefault("get_fast_info", AsyncMock(return_value=json.dumps({"error": True, "message": "stubbed failure"})))
             with patch.multiple(fundamentals_tools, **stubs):
                 raw = await server.analyze_position_signals(ticker)
             return _envelope_tool_result("analyze_position_signals", raw)

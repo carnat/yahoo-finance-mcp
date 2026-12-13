@@ -29,6 +29,7 @@ from yfmcp.app import yfinance_server
 from yfmcp.cache import TTL_EDGAR, _tool_cache
 from yfmcp.clients.edgar import (
     EdgarError,
+    _SEC_DOCUMENT_READ_MAX_CHARS,
     _edgar_build_filing_urls,
     _edgar_get,
     _edgar_get_company_facts,
@@ -1538,6 +1539,9 @@ async def _fd_found_fact_result(
     # A named year is labelled as the period it selected, not by the fy of the filing that carried it (2.5.16).
     if named_year_label:
         period_label = named_year_label
+    elif period_label:
+        # 4.0.2 (F71): a discrete quarter (fp Q1-Q4, a 60-110 day duration) is labelled "FY<yyyy> Q<n>".
+        period_label += _discrete_quarter_suffix(picked.get("fp"), picked.get("start"), picked.get("end"))
 
     xbrl_context = _fd_build_xbrl_context(picked, concept_used, resolved_mode, segment_label)
 
@@ -1697,7 +1701,6 @@ _FILING_SEARCH_MAX_EXHIBITS = 4
 _FILING_SEARCH_TABLE_ROWS = 40
 
 
-_SEC_DOCUMENT_READ_MAX_CHARS = 12_000_000
 
 
 async def _projected_filing_document(url: str) -> dict | None:
@@ -2547,11 +2550,36 @@ def _filing_period_failure(tool: str, period: Any) -> str | None:
     return None
 
 
-# Revenue names accepted as fact, as the Worker's SEC_XBRL_CONCEPT_ALIASES does.
-_REVENUE_FACT_ALIASES = {
-    "revenue", "revenues", "totalrevenue", "salesrevenuenet",
-    "revenuefromcontractwithcustomerexcludingassessedtax", "revenuefromcontractwithcustomerincludingassessedtax",
+# Concept names accepted as fact, as the Worker's SEC_XBRL_CONCEPT_ALIASES (cash added in 4.0.2, PY-3).
+_SEC_XBRL_CONCEPT_ALIASES = {
+    "cash": FilingFactType.cash,
+    "cashandcashequivalentsatcarryingvalue": FilingFactType.cash,
+    "revenuefromcontractwithcustomerexcludingassessedtax": FilingFactType.total_revenue,
+    "revenuefromcontractwithcustomerincludingassessedtax": FilingFactType.total_revenue,
+    "revenues": FilingFactType.total_revenue,
+    "revenue": FilingFactType.total_revenue,
+    "salesrevenuenet": FilingFactType.total_revenue,
+    "totalrevenue": FilingFactType.total_revenue,
 }
+_SUPPORTED_XBRL_CONCEPT_ALIASES = [
+    "CashAndCashEquivalentsAtCarryingValue",
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "RevenueFromContractWithCustomerIncludingAssessedTax",
+    "Revenues",
+    "SalesRevenueNet",
+]
+_SEC_CONCEPT_PREFIX_RE = _re.compile(r"^(?:us-gaap|dei|srt|country):", _re.I)
+
+
+def _mapped_sec_fact_type(value: str) -> FilingFactType | None:
+    """The Worker's mappedSecFactType: a supported concept name (any prefix, case or punctuation) to its fact type."""
+    return _SEC_XBRL_CONCEPT_ALIASES.get(_re.sub(r"[^A-Za-z0-9]", "", _SEC_CONCEPT_PREFIX_RE.sub("", value)).lower())
+
+
+def _looks_like_sec_xbrl_concept(value: str) -> bool:
+    """The Worker's looksLikeSecXbrlConcept: an UpperCamelCase name such as NetIncomeLoss."""
+    bare = _SEC_CONCEPT_PREFIX_RE.sub("", value.strip())
+    return bool(_re.fullmatch(r"[A-Z][A-Za-z0-9]+", bare)) and bool(_re.search(r"[a-z][A-Z]", bare))
 
 
 @yfinance_server.tool(name="extract_sec_filing_fact", description="Canonical SEC fact extractor (routes to get_filing_data or extract_filing_fact).")
@@ -2570,16 +2598,34 @@ async def extract_sec_filing_fact(
     failure = _filing_period_failure("extract_sec_filing_fact", period)
     if failure:
         return failure
-    routed_fact_type = fact_type
-    if routed_fact_type is None and fact is not None and _re.sub(r"[^a-z0-9]", "", _re.sub(r"^(?:us-gaap|dei|srt|country):", "", fact, flags=_re.I).lower()) in _REVENUE_FACT_ALIASES:
-        routed_fact_type = FilingFactType.total_revenue
-    if routed_fact_type is None and fact is not None:
-        try:
-            routed_fact_type = FilingFactType(fact)
-        except Exception:
-            routed_fact_type = FilingFactType.geographic_revenue if region is not None else None
-    if routed_fact_type is not None or region is not None or fact_name is None:
-        routed_fact_type = routed_fact_type or FilingFactType.geographic_revenue
+    # Routing as the Worker's extract_sec_filing_fact (4.0.2, PY-3): an unsupported XBRL concept is refused, a supported
+    # concept name maps to its fact type wherever it is given, and with no fact the default is total revenue unless a
+    # region is given. Before 4.0.2 Python sent NetIncomeLoss, or no fact at all, to a geographic revenue lookup.
+    fact_type_value = fact_type.value if isinstance(fact_type, FilingFactType) else fact_type
+    requested_fact_name = next((v for v in (fact_type_value, fact, fact_name) if v is not None), None)
+    requested_fact_name = str(requested_fact_name) if requested_fact_name is not None else ""
+    mapped_fact = _mapped_sec_fact_type(requested_fact_name) if requested_fact_name else None
+    if requested_fact_name and mapped_fact is None and _looks_like_sec_xbrl_concept(requested_fact_name):
+        return _mcp_failure(
+            "extract_sec_filing_fact", "UNSUPPORTED_XBRL_CONCEPT",
+            f"Unsupported XBRL concept '{requested_fact_name}'. Use a supported fact_type or one of the supported concept aliases.",
+            meta_extra={"supportedXbrlConceptAliases": list(_SUPPORTED_XBRL_CONCEPT_ALIASES),
+                        "supportedFactTypes": ["cash", "total_revenue", "geographic_revenue", "segment_revenue"]},
+        )
+    if fact_type is not None or region is not None or fact_name is None or fact is not None or mapped_fact is not None:
+        routed_fact_type = mapped_fact
+        if routed_fact_type is None and fact_type_value is not None:
+            routed_fact_type = FilingFactType(fact_type_value)
+        if routed_fact_type is None and fact is not None:
+            try:
+                routed_fact_type = FilingFactType(fact)
+            except ValueError:
+                routed_fact_type = None
+        if routed_fact_type is None:
+            routed_fact_type = FilingFactType.geographic_revenue if region is not None else FilingFactType.total_revenue
+        # 4.0.2 (F64): a region narrows revenue to that region; total revenue for a regional request is a wrong answer.
+        if region is not None and routed_fact_type == FilingFactType.total_revenue:
+            routed_fact_type = FilingFactType.geographic_revenue
         raw = await get_filing_data(ticker=ticker, fact_type=routed_fact_type, region=region, filing_type=filing_type, period=period, period_mode=period_mode,
                                     accession_number=accession_number)
         parsed_payload: dict = {}
@@ -3561,3 +3607,15 @@ async def _resolve_periodic_filings(ticker: str, filing_type: str, accession_num
             filings.append(("latest_annual_fallback", yearly))
         return filings, None
     return [("primary", yearly)], None
+
+
+def _discrete_quarter_suffix(fp, start, end) -> str:
+    """" Q<n>" for a discrete-quarter XBRL fact (fp Q1-Q4 with a 60-110 day duration), else "" (4.0.2, F71)."""
+    m = _re.match(r"^Q([1-4])$", str(fp or "").strip().upper())
+    if not m or start is None or end is None:
+        return ""
+    try:
+        days = (datetime.date.fromisoformat(str(end)[:10]) - datetime.date.fromisoformat(str(start)[:10])).days
+    except ValueError:
+        return ""
+    return f" Q{m.group(1)}" if 60 <= days <= 110 else ""

@@ -64,7 +64,7 @@ from yfmcp.tools.sec import (
     search_filing_text,
     search_sec_filing_text,
 )
-from yfmcp.util import _compact_excerpt, _nn, _safe_json_loads, _unwrap_payload, _utf16_length
+from yfmcp.util import _compact_excerpt, _js_json_numbers, _nn, _safe_json_loads, _unwrap_payload, _utf16_length
 from yfmcp.validation import _sanitize_sec_html, _validate_accession, _validate_ticker
 
 
@@ -1027,7 +1027,7 @@ async def extract_dilution_bridge(
                 break
     if any(item is not None and item[1] for item in loaded):
         out["warnings"].append({"code": "FILING_READ_TRUNCATED", "message": "A filing exceeded the read limit; facts past that point were not parsed.", "severity": "warning"})
-    return json.dumps(out)
+    return json.dumps(_js_json_numbers(out))  # numbers as the Worker writes them (4.0.2, Low 9)
 
 
 @yfinance_server.tool(
@@ -1055,7 +1055,7 @@ async def extract_capital_structure(
         out = _cs.capital_structure(ticker.upper(), loaded[0], funding, maturity_matches)
     if loaded[1]:
         out["warnings"].append({"code": "FILING_READ_TRUNCATED", "message": "The filing exceeded the read limit; facts past that point were not parsed.", "severity": "warning"})
-    return json.dumps(out)
+    return json.dumps(_js_json_numbers(out))  # numbers as the Worker writes them (4.0.2, Low 9)
 
 
 @yfinance_server.tool(
@@ -1077,7 +1077,7 @@ async def get_share_count_scenarios(
     bridge = _unwrap_payload(raw)
     if bridge.get("error") is True or bridge.get("basis") != "MECHANICAL_COMPANY_DISCLOSED":
         return raw
-    return json.dumps(_ss.share_count_scenarios(ticker, bridge, parsed["scenarios"]))
+    return json.dumps(_js_json_numbers(_ss.share_count_scenarios(ticker, bridge, parsed["scenarios"])))  # 4.0.2, Low 9
 
 
 _SCHEDULE_SEARCH_TERMS = [

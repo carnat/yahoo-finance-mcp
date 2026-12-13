@@ -327,7 +327,8 @@ def _build_sec_event_item(ticker: str, filing: dict, retrieved_at: str, issuer: 
     confidence = "HIGH" if (accession and accepted_at and url) else ("MEDIUM" if accession and url else "LOW")
     title = f"{filing_type} filed" if filing_type else "SEC filing"
     event_type = _event_type_from_form(filing_type)
-    duplicate_group_id = _make_duplicate_group_id(ticker, title, published_at, issuer, url)
+    # Each filing is its own event: two 8-Ks filed the same day are not duplicates, so the accession is in the key (4.0.2, F89).
+    duplicate_group_id = _make_duplicate_group_id(ticker, f"{title} {accession}" if accession else title, published_at, issuer, url)
     if duplicate_group_id is None:
         warnings.append({"code": "DEDUPE_WEAK_KEY", "message": "Weak dedupe key for at least one item.", "severity": "warning"})
     item = {
