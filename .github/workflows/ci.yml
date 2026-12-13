@@ -136,6 +136,9 @@ jobs:
       - name: Fetch allow-list, redirect, CORS and evidence-guard tests
         run: python scripts/test_url_policy.py -v
 
+      - name: Linear-time HTML stripping tests (4.0.3)
+        run: python scripts/test_html_linear_time.py -v
+
       - name: Worker per-invocation subrequest budget guard tests
         run: python scripts/test_worker_budget.py -v
 

@@ -181,6 +181,11 @@ function checkedUrl(url: string): URL {
   return check.url;
 }
 
+/** The only request headers a redirect carries to another origin (4.0.3); yfmcp/url_policy.py has the same set. */
+export const CROSS_ORIGIN_REDIRECT_HEADERS: ReadonlySet<string> = new Set([
+  "accept", "accept-encoding", "accept-language", "cache-control", "content-type", "user-agent",
+]);
+
 /**
  * fetch() for provider requests, and the single choke point for outbound URLs.
  *
@@ -224,9 +229,13 @@ export async function providerFetch(input: string | URL, init: RequestInit = {})
       requestInit = { ...rest, method: "GET" };
     }
     if (next.origin !== current.origin && requestInit.headers) {
-      // As fetch's own redirect handling does: a credential header stays with its origin.
-      const headers = new Headers(requestInit.headers);
-      headers.delete("Authorization");
+      // A credential header stays with its origin (4.0.3, SEC-003): on a cross-origin hop only the plain
+      // request headers go on, so an API key header (X-Finnhub-Token, Ocp-Apim-Subscription-Key), Authorization
+      // and a Cookie never reach the other host, even another allow-listed one.
+      const headers = new Headers();
+      for (const [name, value] of new Headers(requestInit.headers).entries()) {
+        if (CROSS_ORIGIN_REDIRECT_HEADERS.has(name.toLowerCase())) headers.append(name, value);
+      }
       requestInit = { ...requestInit, headers };
     }
     current = next;

@@ -106,6 +106,9 @@ TRANSCRIPT_REFUSAL = (
     "and approved company IR pages. Paste the text as raw_text instead."
 )
 
+RAW_TEXT_TOO_LONG = ("raw_text is longer than 5,000,000 characters, the limit for a fetched page. "
+                     "Paste the transcript text, or a shorter part of the page.")
+
 _HARNESS = r"""
 const mod = await import(process.argv[2]);
 const CHECK_CASES = JSON.parse(process.env.CHECK_CASES);
@@ -122,7 +125,9 @@ globalThis.fetch = async (input, init = {}) => {
   const url = typeof input === "string" ? input : input.url;
   const headers = new Headers(init.headers || {});
   calls.push({ url, method: init.method || "GET", redirect: init.redirect ?? null, body: init.body ?? null,
-               authorization: headers.get("Authorization"), custom: headers.get("X-Custom") });
+               authorization: headers.get("Authorization"), custom: headers.get("X-Custom"),
+               token: headers.get("X-Finnhub-Token"), cookie: headers.get("Cookie"), ua: headers.get("User-Agent"),
+               accept: headers.get("Accept") });
   const route = routes[url];
   if (!route) return new Response("unavailable", { status: 503 });
   const status = route.status ?? 200;
@@ -190,7 +195,8 @@ await follow("crossOriginDropsAuthorization", "https://www.sec.gov/a", {
   "https://www.sec.gov/a": redirect(302, "https://www.sec.gov/b"),
   "https://www.sec.gov/b": redirect(302, "https://data.sec.gov/c"),
   "https://data.sec.gov/c": { body: "x" },
-}, { headers: { Authorization: "Bearer provider-key", "X-Custom": "kept" } });
+}, { headers: { Authorization: "Bearer provider-key", "X-Custom": "kept", "X-Finnhub-Token": "fh-key", Cookie: "B=1",
+                "User-Agent": "ua/1", Accept: "application/json" } });
 await follow("disallowedStart", "https://evil.example/", {});
 await follow("ipLiteralStart", "https://169.254.169.254/latest/meta-data/", {});
 await follow("redirectWithoutLocation", "https://www.sec.gov/a", { "https://www.sec.gov/a": redirect(302, null) });
@@ -218,6 +224,13 @@ r.ptrHttp = await ptr("http://example.com/");
 r.ptrSecArchives = await ptr("https://www.sec.gov/Archives/edgar/data/1/x.htm");
 r.ptrRawTextWithUrl = await ptr("https://example.com/", "Revenue rose. See https://169.254.169.254/latest/meta-data/ and http://localhost/.");
 r.ptrRawTextOnly = await ptr("", "Plain transcript text about revenue.");
+// 4.0.3 (SEC-002): raw_text over the fetched-page limit is refused before parsing; a pathological one parses fast.
+r.ptrRawTextTooLong = await ptr("", "x".repeat(5_000_001));
+{
+  const t0 = performance.now();
+  r.ptrRawTextPathological = await ptr("", "<".repeat(100_000) + " ".repeat(100_000) + "<!--".repeat(25_000) + "<script>".repeat(12_500));
+  r.ptrRawTextPathologicalMs = performance.now() - t0;
+}
 
 // ── index_earnings_release source_url ───────────────────────────────────────
 const ier = async (url) => {
@@ -430,7 +443,15 @@ class TestWorkerRedirects(WorkerCase):
     def test_authorization_stays_with_its_origin(self) -> None:
         calls = self.r["crossOriginDropsAuthorization"]["calls"]
         self.assertEqual([c["authorization"] for c in calls], ["Bearer provider-key", "Bearer provider-key", None])
-        self.assertEqual([c["custom"] for c in calls], ["kept", "kept", "kept"])
+
+    def test_only_plain_headers_cross_origins(self) -> None:
+        # 4.0.3 (SEC-003): an API key header, a cookie and any other header stay with their origin; the plain
+        # request headers go on.
+        calls = self.r["crossOriginDropsAuthorization"]["calls"]
+        for key, sent in (("custom", "kept"), ("token", "fh-key"), ("cookie", "B=1")):
+            self.assertEqual([c[key] for c in calls], [sent, sent, None], key)
+        self.assertEqual([c["ua"] for c in calls], ["ua/1"] * 3)
+        self.assertEqual([c["accept"] for c in calls], ["application/json"] * 3)
 
     def test_disallowed_first_url_is_refused_before_any_fetch(self) -> None:
         self.refused("disallowedStart", "URL host not allowed", fetches=0)
@@ -470,6 +491,13 @@ class TestWorkerCallerUrls(WorkerCase):
         res = self.r["ptrSecArchives"]
         self.assertEqual(res["hosts"], ["www.sec.gov"])
         self.assertEqual(res["out"]["error"]["code"], "FETCH_ERROR")   # the fake fetch answers 503
+
+    def test_raw_text_over_the_limit_is_refused_and_long_runs_parse_fast(self) -> None:
+        self.assertEqual(self.r["ptrRawTextTooLong"]["out"], {"ok": False, "error": {
+            "code": "INPUT_VALIDATION_ERROR", "message": RAW_TEXT_TOO_LONG}})
+        self.assertEqual(self.r["ptrRawTextTooLong"]["fetches"], 0)
+        self.assertEqual(self.r["ptrRawTextPathological"]["out"]["source"], "raw_text")
+        self.assertLess(self.r["ptrRawTextPathologicalMs"], 2000)
 
     def test_raw_text_is_never_fetched_even_with_urls_in_it(self) -> None:
         for name in ("ptrRawTextWithUrl", "ptrRawTextOnly"):
@@ -612,7 +640,9 @@ class _FakeHttps(urllib.request.HTTPSHandler):
 
     def https_open(self, req):  # noqa: D102
         self.seen.append({"url": req.full_url, "method": req.get_method(), "data": req.data,
-                          "authorization": req.get_header("Authorization"), "custom": req.get_header("X-custom")})
+                          "authorization": req.get_header("Authorization"), "custom": req.get_header("X-custom"),
+                          "token": req.get_header("X-finnhub-token"), "ua": req.get_header("User-agent"),
+                          "accept": req.get_header("Accept")})
         status, location, body = self.routes[req.full_url]
         headers = email.message.Message()
         if location:
@@ -721,10 +751,15 @@ class TestPythonUrlPolicy(unittest.TestCase):
             "https://www.sec.gov/a": _redir(302, "https://www.sec.gov/b"),
             "https://www.sec.gov/b": _redir(302, "https://data.sec.gov/c"),
             "https://data.sec.gov/c": (200, None, b"x"),
-        }, headers={"Authorization": "Bearer provider-key", "X-Custom": "kept"})
+        }, headers={"Authorization": "Bearer provider-key", "X-Custom": "kept", "X-Finnhub-Token": "fh-key",
+                    "User-Agent": "ua/1", "Accept": "application/json"})
         self.assertIsNone(error)
         self.assertEqual([c["authorization"] for c in handler.seen], ["Bearer provider-key", "Bearer provider-key", None])
-        self.assertEqual([c["custom"] for c in handler.seen], ["kept", "kept", "kept"])
+        # 4.0.3 (SEC-003): only the plain request headers cross origins.
+        self.assertEqual([c["custom"] for c in handler.seen], ["kept", "kept", None])
+        self.assertEqual([c["token"] for c in handler.seen], ["fh-key", "fh-key", None])
+        self.assertEqual([c["ua"] for c in handler.seen], ["ua/1"] * 3)
+        self.assertEqual([c["accept"] for c in handler.seen], ["application/json"] * 3)
 
     def test_first_url_is_checked_before_any_request(self) -> None:
         for start in ("https://evil.example/", "https://169.254.169.254/latest/meta-data/", "http://www.sec.gov/a"):
@@ -772,6 +807,13 @@ class TestPythonUrlPolicy(unittest.TestCase):
                 out = ptr(url, raw)
                 self.assertEqual(out["data"]["source"], "raw_text")
                 self.assertIsNone(out["data"]["url"])
+            # 4.0.3 (SEC-002): over the fetched-page limit is refused; a pathological one parses fast.
+            self.assertEqual(ptr("", "x" * 5_000_001)["error"], {"code": "INPUT_VALIDATION_ERROR", "message": RAW_TEXT_TOO_LONG})
+            import time
+            started = time.perf_counter()
+            out = ptr("", "<" * 100_000 + " " * 100_000 + "<!--" * 25_000 + "<script>" * 12_500)
+            self.assertEqual(out["data"]["source"], "raw_text")
+            self.assertLess(time.perf_counter() - started, 2.0)
 
     def test_index_earnings_release_refusal(self) -> None:
         import asyncio

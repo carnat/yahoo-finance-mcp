@@ -7,6 +7,7 @@ import json as _json
 import re as _re
 from pathlib import Path as _Path
 from yfmcp.clients.endpoints import SEC_ARCHIVES_PREFIX
+from yfmcp.parsing.html import _remove_html_elements
 
 
 # ---------------------------------------------------------------------------
@@ -151,9 +152,15 @@ def _validate_sec_url(url: str) -> str | None:
     return None
 
 
+_SANITIZE_SCRIPT_OPEN_RE = _re.compile(r"<script", _re.IGNORECASE)
+_SANITIZE_STYLE_OPEN_RE = _re.compile(r"<style", _re.IGNORECASE)
+# (?<!\s): a match starts only where a whitespace run starts, so a long run is tried once (4.0.3).
+_SANITIZE_HANDLER_RE = _re.compile(r'(?<!\s)\s+on\w+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)', _re.IGNORECASE)
+
+
 def _sanitize_sec_html(html: str) -> str:
     """Strip script/style tags and event handler attributes from SEC HTML."""
-    html = _re.sub(r'<script[^>]*>.*?</script[^>]*>', '', html, flags=_re.DOTALL | _re.IGNORECASE)
-    html = _re.sub(r'<style[^>]*>.*?</style[^>]*>', '', html, flags=_re.DOTALL | _re.IGNORECASE)
-    html = _re.sub(r'\s+on\w+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)', '', html, flags=_re.IGNORECASE)
-    return html
+    # Linear-time removal, the same result as the former DOTALL regexes (4.0.3, SEC-002).
+    html = _remove_html_elements(html, "script", "", open_re=_SANITIZE_SCRIPT_OPEN_RE)
+    html = _remove_html_elements(html, "style", "", open_re=_SANITIZE_STYLE_OPEN_RE)
+    return _SANITIZE_HANDLER_RE.sub('', html)

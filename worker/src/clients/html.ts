@@ -4,6 +4,70 @@
  * and the stated monetary unit scale of a filing table.
  */
 
+// Linear-time tag and element removal (4.0.3, SEC-002). Each helper gives exactly what the global regex it replaces
+// gives, without the quadratic rescans that a long run of "<", "<!--", "<script" or whitespace caused (about 5 s of
+// CPU per 100 KB of such text, from a fetched page or a caller's raw_text).
+
+/**
+ * text.replace(re, repl) for a tag pattern that ends in ">" and has no other ">" in it: a "<" after the last ">" can
+ * never match, so that tail is left as it is instead of being rescanned from every "<" in it.
+ */
+export function replaceTags(text: string, re: RegExp, repl: string): string {
+  const end = text.lastIndexOf(">") + 1;
+  return end === text.length ? text.replace(re, repl) : text.slice(0, end).replace(re, repl) + text.slice(end);
+}
+
+/**
+ * text.replace(/<open[\s\S]*?close/g, repl) for a literal open and close marker, found by `open` and `close`
+ * (global, sticky-free regexes for the markers alone), where an element ends at the first ">" from `closeEndFrom`
+ * characters after the close marker (`closeNeedsGt`) or at the marker itself. A start that finds no close ends the
+ * scan: every later start would fail the same way.
+ */
+function removeDelimited(
+  text: string,
+  open: RegExp,
+  openNeedsGt: boolean,
+  close: RegExp,
+  closeNeedsGt: boolean,
+  repl: string,
+): string {
+  let out = "";
+  let copied = 0;
+  let from = 0;
+  for (;;) {
+    open.lastIndex = from;
+    const o = open.exec(text);
+    if (o === null) break;
+    const bodyStart = openNeedsGt ? text.indexOf(">", o.index + o[0].length) + 1 : o.index + o[0].length;
+    if (bodyStart === 0) break;
+    close.lastIndex = bodyStart;
+    const c = close.exec(text);
+    if (c === null) break;
+    const end = closeNeedsGt ? text.indexOf(">", c.index + c[0].length) + 1 : c.index + c[0].length;
+    if (end === 0) break;
+    out += text.slice(copied, o.index) + repl;
+    copied = from = end;
+  }
+  return copied === 0 ? text : out + text.slice(copied);
+}
+
+/** As .replace(/<!--[\s\S]*?-->/g, repl). */
+export function removeHtmlComments(text: string, repl: string): string {
+  return removeDelimited(text, /<!--/g, false, /-->/g, false, repl);
+}
+
+/** As .replace(/<script\b[^>]*>[\s\S]*?<\/script[^>]*>/gi, repl), and the same for style. */
+export function removeHtmlElements(text: string, tag: "script" | "style", repl: string): string {
+  return removeDelimited(text, new RegExp(`<${tag}\\b`, "gi"), true, new RegExp(`<\\/${tag}`, "gi"), true, repl);
+}
+
+// The (?<!\s) is the 4.0.3 fix: a match can only start where a whitespace run starts, so a long run is tried once.
+const HANDLER_ATTR_RE = /(?<!\s)\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi;
+const INLINE_TAG_RE = /<\/?(?:span|font|b|i|u|em|strong|a|sup|sub|small|ix:[a-z]+)\b[^>]*>/gi;
+const ANY_TAG_RE = /<[^>]+>/g;
+const BLOCK_CLOSE_RE = /<(?:br|\/p|\/div|\/li|\/tr|\/h[1-6]|\/section)\b[^>]*>/gi;
+const BLOCK_OPEN_RE = /<(?:p|div|li|tr|h[1-6]|section)\b[^>]*>/gi;
+
 /** Parse a single HTML <table> into a list of rows (each row is a list of plain-text cells). */
 export function parseHtmlTable(tableHtml: string): string[][] {
   const rows: string[][] = [];
@@ -22,17 +86,13 @@ export function parseHtmlTable(tableHtml: string): string[][] {
 }
 
 export function stripHtmlTags(html: string): string {
-  const sanitizedHtml = html
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script[^>]*>/gi, " ")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style[^>]*>/gi, " ")
-    .replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, " ");
+  const sanitizedHtml = sanitizeFilingHtml(html);
   // Remove all HTML tags first, then decode entities in a single pass to avoid
   // double-unescaping. Inline tags render without a break: "FINANC</span><span>IAL"
   // is one word (ASTS 10-Q headings, 2.4.5); whitespace in the HTML still separates.
-  const noTags = sanitizedHtml.replace(/<\/?(?:span|font|b|i|u|em|strong|a|sup|sub|small|ix:[a-z]+)\b[^>]*>/gi, "").replace(/<[^>]+>/g, " ");
+  const noTags = replaceTags(replaceTags(sanitizedHtml, INLINE_TAG_RE, ""), ANY_TAG_RE, " ");
   const decoded = decodeHtmlEntities(noTags);
-  return decoded.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  return replaceTags(decoded, ANY_TAG_RE, " ").replace(/\s+/g, " ").trim();
 }
 
 const HTML_ENTITY_MAP: Record<string, string> = {
@@ -60,18 +120,18 @@ export function decodeHtmlEntities(text: string): string {
 }
 
 export function sanitizeFilingHtml(html: string): string {
-  return html
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script[^>]*>/gi, " ")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style[^>]*>/gi, " ")
-    .replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, " ");
+  const withoutElements = removeHtmlElements(removeHtmlElements(removeHtmlComments(html, " "), "script", " "), "style", " ");
+  return withoutElements.replace(HANDLER_ATTR_RE, " ");
+}
+
+/** Block tags become line breaks (shared by htmlToReadableText and _stripHtmlTagsIdx). */
+function breakBlocks(html: string): string {
+  return replaceTags(replaceTags(html, BLOCK_CLOSE_RE, "\n"), BLOCK_OPEN_RE, "\n");
 }
 
 export function htmlToReadableText(html: string): string {
-  const blockBroken = sanitizeFilingHtml(html)
-    .replace(/<(?:br|\/p|\/div|\/li|\/tr|\/h[1-6]|\/section)\b[^>]*>/gi, "\n")
-    .replace(/<(?:p|div|li|tr|h[1-6]|section)\b[^>]*>/gi, "\n");
-  const withoutTags = blockBroken.replace(/<[^>]+>/g, " ");
+  const blockBroken = breakBlocks(sanitizeFilingHtml(html));
+  const withoutTags = replaceTags(blockBroken, ANY_TAG_RE, " ");
   const entityMap: Record<string, string> = {
     "&nbsp;": " ",
     "&amp;": "&",
@@ -272,17 +332,10 @@ export function tableUnitScale(tableHtml: string, beforeHtml: string): "thousand
 }
 
 export function _stripHtmlTagsIdx(html: string): string {
-  const sanitizedHtml = html
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script[^>]*>/gi, " ")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style[^>]*>/gi, " ")
-    .replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, " ");
-  const blockBroken = sanitizedHtml
-    .replace(/<(?:br|\/p|\/div|\/li|\/tr|\/h[1-6]|\/section)\b[^>]*>/gi, "\n")
-    .replace(/<(?:p|div|li|tr|h[1-6]|section)\b[^>]*>/gi, "\n");
+  const blockBroken = breakBlocks(sanitizeFilingHtml(html));
   // Inline tags render without a break: "FINANC</span><span>IAL" is one word
   // (ASTS 10-Q headings, 2.4.5). Whitespace written in the HTML still separates.
-  const noTags = blockBroken.replace(/<\/?(?:span|font|b|i|u|em|strong|a|sup|sub|small|ix:[a-z]+)\b[^>]*>/gi, "").replace(/<[^>]+>/g, " ");
+  const noTags = replaceTags(replaceTags(blockBroken, INLINE_TAG_RE, ""), ANY_TAG_RE, " ");
   const decoded = decodeHtmlEntities(noTags);
   // A no-break space is a space (2.5.20): Python's ASCII \s would not match it in the mirrored readers.
   const lines = decoded.split("\n").map(line => line.replace(/[ \t\u00a0]+/g, " ").trim());

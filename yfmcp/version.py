@@ -1,3 +1,3 @@
 """Canonical public release version for both MCP runtimes."""
 
-RELEASE_VERSION = "4.0.2"
+RELEASE_VERSION = "4.0.3"
