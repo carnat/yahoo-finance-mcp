@@ -490,6 +490,12 @@ def require_allowed(url: str) -> None:
         raise UrlPolicyError(reason)
 
 
+# The only request headers a redirect carries to another origin (4.0.3); worker/src/request-context.ts has the same set.
+CROSS_ORIGIN_REDIRECT_HEADERS = frozenset({
+    "accept", "accept-encoding", "accept-language", "cache-control", "content-type", "user-agent",
+})
+
+
 class CheckedRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Follow redirects, re-checking every hop against the allow-list (at most 5 hops)."""
 
@@ -514,7 +520,12 @@ class CheckedRedirectHandler(urllib.request.HTTPRedirectHandler):
         else:
             new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is not None and _origin(req.full_url) != _origin(newurl):
-            new.remove_header("Authorization")   # a credential header stays with its origin
+            # A credential header stays with its origin (4.0.3, SEC-003): on a cross-origin hop only the plain
+            # request headers go on, so an API key header (X-Finnhub-Token, Ocp-Apim-Subscription-Key) and
+            # Authorization never reach the other host. Cookies come from a cookie jar, per host, on each hop.
+            for name in list(new.headers):
+                if name.lower() not in CROSS_ORIGIN_REDIRECT_HEADERS:
+                    new.remove_header(name)
         return new
 
 

@@ -16,20 +16,87 @@ import re as _re
 _INLINE_TAG_RE = _re.compile(r"</?(?:span|font|b|i|u|em|strong|a|sup|sub|small|ix:[a-z]+)\b[^>]*>", _re.IGNORECASE)
 
 
+_ANY_TAG_RE = _re.compile(r"<[^>]+>")
+
+
+# Linear-time tag and element removal (4.0.3, SEC-002), mirroring worker/src/clients/html.ts. Each helper gives
+# exactly what the regex substitution it replaces gives, without the quadratic rescans that a long run of "<",
+# "<!--", "<script" or whitespace caused (seconds of CPU on 40 KB of such text, from a page or a caller's raw_text).
+
+def _sub_tags(pattern: "_re.Pattern[str]", repl: str, text: str) -> str:
+    """pattern.sub(repl, text) for a tag pattern that ends in ">" and has no other ">": a "<" after the last ">"
+    can never match, so that tail is left as it is instead of being rescanned from every "<" in it."""
+    end = text.rfind(">") + 1
+    return pattern.sub(repl, text) if end == len(text) else pattern.sub(repl, text[:end]) + text[end:]
+
+
+def _remove_delimited(text: str, open_re: "_re.Pattern[str]", open_needs_gt: bool,
+                      close_re: "_re.Pattern[str]", close_needs_gt: bool, repl: str) -> str:
+    """Remove each open-marker ... close-marker element (lazily, as ``[\\s\\S]*?`` does), where a marker that
+    needs ">" extends to the first ">" after it. A start that finds no close ends the scan: every later start
+    would fail the same way."""
+    parts: list[str] = []
+    copied = start = 0
+    while True:
+        o = open_re.search(text, start)
+        if o is None:
+            break
+        body = text.find(">", o.end()) + 1 if open_needs_gt else o.end()
+        if body == 0:
+            break
+        c = close_re.search(text, body)
+        if c is None:
+            break
+        end = text.find(">", c.end()) + 1 if close_needs_gt else c.end()
+        if end == 0:
+            break
+        parts.append(text[copied:o.start()])
+        parts.append(repl)
+        copied = start = end
+    if copied == 0:
+        return text
+    parts.append(text[copied:])
+    return "".join(parts)
+
+
+_COMMENT_OPEN_RE = _re.compile(r"<!--")
+_COMMENT_CLOSE_RE = _re.compile(r"-->")
+_ELEMENT_MARKERS = {
+    tag: (_re.compile(rf"<{tag}\b", _re.IGNORECASE), _re.compile(rf"</{tag}", _re.IGNORECASE))
+    for tag in ("script", "style")
+}
+
+
+def _remove_html_comments(text: str, repl: str) -> str:
+    """As re.sub(r"<!--[\\s\\S]*?-->", repl, text)."""
+    return _remove_delimited(text, _COMMENT_OPEN_RE, False, _COMMENT_CLOSE_RE, False, repl)
+
+
+def _remove_html_elements(text: str, tag: str, repl: str, open_re: "_re.Pattern[str] | None" = None) -> str:
+    """As re.sub(rf"<{tag}\\b[^>]*>[\\s\\S]*?</{tag}[^>]*>", repl, text, flags=re.I); open_re replaces the
+    opening marker (validation's sanitizer has no \\b)."""
+    default_open, close_re = _ELEMENT_MARKERS[tag]
+    return _remove_delimited(text, open_re or default_open, True, close_re, True, repl)
+
+
 def _strip_html_tags(html_str: str) -> str:
     """Remove HTML tags and decode entities to produce plain text."""
-    text = _INLINE_TAG_RE.sub("", html_str)
-    text = _re.sub(r"<[^>]+>", " ", text)
+    text = _sub_tags(_INLINE_TAG_RE, "", html_str)
+    text = _sub_tags(_ANY_TAG_RE, " ", text)
     text = _html_module.unescape(text)
     return _re.sub(r"\s+", " ", text).strip()
 
 
-_COMMENT_RE = _re.compile(r"<!--[\s\S]*?-->")
-_SCRIPT_RE = _re.compile(r"<script\b[^>]*>[\s\S]*?</script[^>]*>", _re.IGNORECASE)
-_STYLE_RE = _re.compile(r"<style\b[^>]*>[\s\S]*?</style[^>]*>", _re.IGNORECASE)
-_HANDLER_ATTR_RE = _re.compile(r"\s+on[a-z]+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", _re.IGNORECASE)
+# The (?<!\s) is the 4.0.3 fix: a match can only start where a whitespace run starts, so a long run is tried once.
+_HANDLER_ATTR_RE = _re.compile(r"(?<!\s)\s+on[a-z]+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", _re.IGNORECASE)
 _BLOCK_CLOSE_RE = _re.compile(r"<(?:br|/p|/div|/li|/tr|/h[1-6]|/section)\b[^>]*>", _re.IGNORECASE)
 _BLOCK_OPEN_RE = _re.compile(r"<(?:p|div|li|tr|h[1-6]|section)\b[^>]*>", _re.IGNORECASE)
+
+
+def _remove_comments_scripts_styles(html_str: str) -> str:
+    text = _remove_html_comments(html_str, " ")
+    text = _remove_html_elements(text, "script", " ")
+    return _remove_html_elements(text, "style", " ")
 
 
 def _strip_html_blocks(html_str: str) -> str:
@@ -38,12 +105,9 @@ def _strip_html_blocks(html_str: str) -> str:
     Release readers need the line breaks: a table row or a bullet is its own line, so "Non-GAAP(1)" in an
     outlook table's header and the "Revenue" row under it are read the same way in both runtimes.
     """
-    text = _COMMENT_RE.sub(" ", html_str)
-    text = _SCRIPT_RE.sub(" ", text)
-    text = _STYLE_RE.sub(" ", text)
-    text = _HANDLER_ATTR_RE.sub(" ", text)
-    text = _BLOCK_OPEN_RE.sub("\n", _BLOCK_CLOSE_RE.sub("\n", text))
-    text = _re.sub(r"<[^>]+>", " ", _INLINE_TAG_RE.sub("", text))
+    text = _HANDLER_ATTR_RE.sub(" ", _remove_comments_scripts_styles(html_str))
+    text = _sub_tags(_BLOCK_OPEN_RE, "\n", _sub_tags(_BLOCK_CLOSE_RE, "\n", text))
+    text = _sub_tags(_ANY_TAG_RE, " ", _sub_tags(_INLINE_TAG_RE, "", text))
     text = _html_module.unescape(_re.sub(r"&nbsp;", " ", text, flags=_re.IGNORECASE))
     lines = [_re.sub(r"[ \t\xa0]+", " ", line).strip() for line in text.split("\n")]
     return "\n".join(line for line in lines if line)
@@ -256,10 +320,7 @@ _TABLE_UNIT_RE = _re.compile(
 
 def _worker_strip_html_tags(html_str: str) -> str:
     """The Worker's stripHtmlTags: comments, scripts, styles and handler attributes go first, then tags and entities."""
-    text = _COMMENT_RE.sub(" ", html_str)
-    text = _SCRIPT_RE.sub(" ", text)
-    text = _STYLE_RE.sub(" ", text)
-    text = _HANDLER_ATTR_RE.sub(" ", text)
+    text = _HANDLER_ATTR_RE.sub(" ", _remove_comments_scripts_styles(html_str))
     return _strip_html_tags(text)
 
 

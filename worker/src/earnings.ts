@@ -122,12 +122,19 @@ async function yahooTranscriptTextForUrl(url: string): Promise<string | null> {
   return paragraphs.length > 0 ? paragraphs.join("\n\n") : null;
 }
 
+// raw_text gets the same 5,000,000-character limit as a fetched page (4.0.3, SEC-002).
+export const RAW_TEXT_MAX_CHARS = 5_000_000;
+const RAW_TEXT_TOO_LONG_MESSAGE = "raw_text is longer than 5,000,000 characters, the limit for a fetched page. Paste the transcript text, or a shorter part of the page.";
+
 export async function parsePublicTranscript(
   url: string = "",
   topics: string[] | null = null,
   rawText: string | null = null,
 ): Promise<string> {
   const hasRawText = typeof rawText === "string" && rawText.trim() !== "";
+  if (hasRawText && (rawText as string).length > RAW_TEXT_MAX_CHARS) {
+    return JSON.stringify({ ok: false, error: { code: "INPUT_VALIDATION_ERROR", message: RAW_TEXT_TOO_LONG_MESSAGE } });
+  }
   if (!hasRawText && !url.startsWith("https://")) {
     return JSON.stringify({ ok: false, error: { code: "INPUT_VALIDATION_ERROR", message: "A valid https:// URL or raw_text is required." } });
   }

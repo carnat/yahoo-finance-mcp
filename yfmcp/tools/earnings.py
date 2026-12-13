@@ -1451,6 +1451,12 @@ async def _yahoo_transcript_text_for_url(url: str) -> str | None:
     return "\n\n".join(paragraphs) if paragraphs else None
 
 
+# raw_text gets the same 5,000,000-character limit as a fetched page (4.0.3, SEC-002); worker/src/earnings.ts mirrors it.
+_RAW_TEXT_MAX_CHARS = 5_000_000
+_RAW_TEXT_TOO_LONG_MESSAGE = ("raw_text is longer than 5,000,000 characters, the limit for a fetched page. "
+                              "Paste the transcript text, or a shorter part of the page.")
+
+
 @yfinance_server.tool(
     name="parse_public_transcript",
     description="Parse a public transcript from an https URL or caller-supplied raw_text, with optional topic filtering.",
@@ -1458,6 +1464,9 @@ async def _yahoo_transcript_text_for_url(url: str) -> str | None:
 async def parse_public_transcript(url: str = "", topics: list[str] | None = None, raw_text: str | None = None) -> str:
     # If raw_text is provided, parse it directly (bypass URL fetching)
     if raw_text and str(raw_text).strip():
+        if len(str(raw_text)) > _RAW_TEXT_MAX_CHARS:
+            return _wrap_envelope_v2("parse_public_transcript", None, error=_RAW_TEXT_TOO_LONG_MESSAGE,
+                                     error_code=ErrorCode.INPUT_VALIDATION_ERROR)
         clean_text = _strip_html_tags(_sanitize_sec_html(str(raw_text)))
         warnings: list[dict] = []
         if topics:

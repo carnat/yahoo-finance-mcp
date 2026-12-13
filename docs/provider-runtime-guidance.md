@@ -3190,6 +3190,35 @@ F-024, F-026, F-029). Both runtimes change alike.
 - **Tests:** 21 new parity cases in `scripts/parity/cases_audit_2251.py`.
 - **Rollback:** redeploy 2.25.0.
 
+## Linear-Time HTML Stripping, raw_text Limit And Redirect Headers (4.0.3)
+
+- **Why:** the two Medium security findings SEC-002 and SEC-003 in the full audit of 2026-12-13. Both runtimes, no new
+  fields, codes or warnings.
+- **SEC-002, HTML stripping in linear time:** the comment, script, style, handler-attribute and tag regexes used by
+  `stripHtmlTags`, `sanitizeFilingHtml`, `htmlToReadableText` and `_stripHtmlTagsIdx` (Worker) and `_strip_html_tags`,
+  `_strip_html_blocks`, `_worker_strip_html_tags` and `_sanitize_sec_html` (Python) rescanned to the end of the text
+  from every "<", "<!--", "<script" or whitespace character that could not match. 40 KB of such text took about a
+  second of CPU, and a 5 MB page far longer. They are replaced with helpers that give exactly the former output:
+  - a tag pattern is applied only up to the last ">", because a "<" after it can never match (`replaceTags` /
+    `_sub_tags`);
+  - comments, scripts and styles are removed by a marker scan (`removeHtmlComments`, `removeHtmlElements` /
+    `_remove_html_comments`, `_remove_html_elements`) that stops at the first start with no close;
+  - the handler-attribute pattern starts only where a whitespace run starts (`(?<!\s)`).
+  - `scripts/test_html_linear_time.py` compares each function with the former regexes on 20,000 generated fragments,
+    and times 200,000-character pathological inputs, in both runtimes.
+- **`parse_public_transcript` `raw_text` limit:** `raw_text` longer than 5,000,000 characters, the limit already used
+  for a fetched page, is `INPUT_VALIDATION_ERROR` before parsing: "raw_text is longer than 5,000,000 characters, the
+  limit for a fetched page. Paste the transcript text, or a shorter part of the page."
+- **SEC-003, headers on a cross-origin redirect:** `providerFetch` and `CheckedRedirectHandler` forward only Accept,
+  Accept-Encoding, Accept-Language, Cache-Control, Content-Type and User-Agent to another origin. Before, only
+  Authorization was dropped, so `X-Finnhub-Token`, `Ocp-Apim-Subscription-Key` and the Worker's Yahoo `Cookie` would
+  follow a redirect to another allow-listed host. Same-origin hops keep every header, as before. Python's Yahoo cookies
+  come from a cookie jar, which applies its own per-host rules on each hop.
+- **Not in this release:** SEC-001 (invocation logs and the path token) and SEC-004 (preview URLs) are Cloudflare
+  settings for the owner. Other `<[^>]+>` uses outside these functions (table unit scale, section readers) run on
+  bounded table or section text and are unchanged.
+- **Rollback:** redeploy 4.0.2.
+
 ## Audit Fixes Without New Fields (4.0.2)
 
 - **Why:** item 1 of "Recommended releases" in the 4.0.1 functional audit of 2026-12-11 (findings F64-F93). Every fix
