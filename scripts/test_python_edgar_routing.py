@@ -229,6 +229,7 @@ class TestDocumentReads(_Base):
         asyncio.run(server.get_filing_outline("AAPL", None, DOC))
         self.assertIn((DOC, edgar._EDGAR_DOCUMENT_KEY), edgar._EDGAR_HTML_CACHE)
         self.assertNotIn((DOC, 5_000_000), edgar._EDGAR_HTML_CACHE)
+        self.assertNotIn((DOC, edgar._SEC_DOCUMENT_READ_MAX_CHARS + 1), edgar._EDGAR_HTML_CACHE)  # capped reads key (4.0.2)
 
 
 class TestPublicTranscriptD9(_Base):

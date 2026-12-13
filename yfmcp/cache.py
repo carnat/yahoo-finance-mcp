@@ -4,6 +4,7 @@ Extracted from server.py in Phase 1 of the refactoring plan.
 """
 
 import datetime
+import threading
 import time
 
 
@@ -22,6 +23,9 @@ class ToolCache:
     def __init__(self, max_entries: int = 2048) -> None:
         self._max_entries = max_entries
         self._store: dict[str, tuple[float, str, float]] = {}  # key -> (stored_at, value, ttl)
+        # Each tool call runs in its own thread, so a set's eviction could iterate the store while another thread
+        # changed it ("dictionary changed size during iteration"); writes and evictions hold this lock (4.0.2, Low 2).
+        self._lock = threading.Lock()
 
     def get(self, key: str) -> tuple[str, bool, str | None] | None:
         """Returns (value, cache_hit, cached_at_iso) or None if miss/expired."""
@@ -44,12 +48,14 @@ class ToolCache:
         return hit[0] if hit else None
 
     def set(self, key: str, value: str, ttl: float) -> None:
-        self._store.pop(key, None)
-        self._store[key] = (time.monotonic(), value, ttl)
-        if len(self._store) > self._max_entries:
-            self._evict()
+        with self._lock:
+            self._store.pop(key, None)
+            self._store[key] = (time.monotonic(), value, ttl)
+            if len(self._store) > self._max_entries:
+                self._evict()
 
     def _evict(self) -> None:
+        """Drop expired entries, then the oldest; the caller holds self._lock."""
         now = time.monotonic()
         for key in [k for k, (stored_at, _, ttl) in self._store.items() if now - stored_at >= ttl]:
             del self._store[key]

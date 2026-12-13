@@ -114,8 +114,12 @@ export function withinDateWindow(publishedAt: string | null, startDate = "", end
   const day = publishedAt.slice(0, 10);
   if (startDate && day < startDate) return false;
   if (endDate && day > endDate) return false;
-  if (lookbackDays != null) {
-    const cutoff = new Date(Date.now() - lookbackDays * 86400000).toISOString().slice(0, 10);
+  // An explicit start date is the lower bound, and an explicit end date anchors the lookback, so a window in the
+  // past is not emptied by a cutoff counted back from today (4.0.2, PY-7: completes F93).
+  if (lookbackDays != null && !startDate) {
+    const endEpoch = endDate && /^\d{4}-\d{2}-\d{2}$/.test(endDate.slice(0, 10)) ? Date.parse(`${endDate.slice(0, 10)}T00:00:00Z`) : NaN;
+    const anchor = Number.isFinite(endEpoch) ? endEpoch : Date.now();
+    const cutoff = new Date(anchor - lookbackDays * 86400000).toISOString().slice(0, 10);
     if (day < cutoff) return false;
   }
   return true;

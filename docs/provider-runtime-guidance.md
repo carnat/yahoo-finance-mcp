@@ -3235,12 +3235,51 @@ F-024, F-026, F-029). Both runtimes change alike.
   without. `get_company_news` is unchanged.
 - **F93, Finnhub company news:** the request covers the caller's `start_date` and `end_date`. With only `end_date`, the
   lookback counts back from it; with neither, from today as before.
+- **Python-side audit (2026-12-13), both runtimes:**
+  - **PY-7 (completes F93):** in `_within_date_window` / `withinDateWindow`, an explicit `start_date` is the lower bound
+    and the lookback is not applied; with only `end_date`, the lookback counts back from it. Before, a window that
+    ended more than 14 days ago still dropped every Finnhub item. This supersedes the two `news.window.search_*` cases
+    in `cases_news_b.py` that pinned the old cut (BR-NWS-213, BR-NWS-248).
+  - **PY-8 (completes F75's clean half):** every failure envelope (`_mcp_failure` / `mcpFailureResult`) and the Yahoo,
+    Finnhub and GlobeNewswire news warnings clean provider request URLs out of their message.
+  - **PY-13 (F70 parity):** a legacy error that carries its own boolean `retryable` puts it in `meta.retryable` and
+    `error.retryable` in both runtimes, as `mcpFailureResult` does with `metaExtra`. Before, Python set only
+    `error.retryable` and the Worker neither.
+- **Python-side audit (2026-12-13), Python only (the Worker already behaved this way):**
+  - **PY-1:** pandas 3 keeps NaN after `df.where(pd.notnull(df), None)`; the three frame readers in fundamentals cast to
+    object first, and every envelope is written with non-finite floats as null and `allow_nan=False`. Before,
+    `get_financial_statement` and `get_earnings_analysis` could return `NaN`, which is not JSON.
+  - **PY-2:** an exception a handler raises becomes a coded failure (TICKER_NOT_FOUND, RATE_LIMIT, PROVIDER_TIMEOUT or
+    PROVIDER_ERROR with the Worker's messages and `retryable`) in the tool wrapper and in grouped routing, as the
+    Worker's `callToolResultInScope`. Before, yfinance's rate-limit error escaped the option tools.
+  - **PY-3:** `extract_sec_filing_fact` routes as the Worker: an unsupported XBRL concept name (`NetIncomeLoss`) is
+    `UNSUPPORTED_XBRL_CONCEPT` with the supported aliases and fact types in meta; a supported concept name maps to its
+    fact type wherever it is given (`fact_name: "Revenues"` is total revenue); with no fact the default is total revenue
+    unless a region is given. Before, both of the first two went to a geographic revenue lookup. A free-text `fact` that
+    is neither a fact type nor a concept name keeps the region-aware default in Python, where the Worker reports
+    "Unsupported fact_type" (planner call, not changed here).
+  - **PY-4:** an SEC archive read of 1 MB or more reads up to the 12M document cap, as the Worker's `edgarReadHtml`;
+    `_SEC_DOCUMENT_READ_MAX_CHARS` moved to `yfmcp/clients/edgar.py`. Before, five call sites stopped at 5 MB.
+  - **PY-5:** companyfacts are cached for 15 minutes, as submissions are (24 hours before), so a new 10-Q or 10-K
+    reaches "latest" the same day.
+  - **PY-6:** an SEC document that is not valid UTF-8 has its bad bytes replaced, as the Worker's decoder does, instead
+    of the whole body being decoded as Latin-1.
+  - **PY-9:** `get_analyst_consensus` with a COMPONENT_FAILED part, and `get_earnings_analysis` with a part that raised,
+    are not cached, so the retry reads them again.
+  - **Low 2 / Low 9:** `ToolCache` and the EDGAR size-bounded caches take a lock when they write and evict;
+    `extract_dilution_bridge`, `extract_capital_structure` and `get_share_count_scenarios` write integral floats as
+    integers, as JSON.stringify does.
+  - **Left as planner calls:** the `get_company_press_releases` half of F88 (PY-14; adds a warning code to that tool),
+    a per-call exhibit-index flag in place of the process-wide one (PY-14), and Python's extra `get_fast_info` call in
+    F70's not-found rule (PY-13 part b).
 - **Not in this release:** the target-period half of F66 (needs a fiscal-calendar rule) and the items above marked as
   planner calls.
-- **Contract:** no new fields, enum values or warning codes.
-- **Tests:** parity cases in `scripts/parity/cases_audit_402.py`; F82 in `cases_providers.py`; F90, F92 and F93 in
-  `cases_news_b.py` (with the cases they supersede updated); F71 in `scripts/test_sec_fact_payloads.py`; F76 in
-  `scripts/test_release_402_worker.py`.
+- **Contract:** no new fields, enum values or warning codes. `UNSUPPORTED_XBRL_CONCEPT` was already the Worker's code and
+  a listed limitation status; Python now returns it too.
+- **Tests:** parity cases in `scripts/parity/cases_audit_402.py` (the Python-side audit's under `audit402py.`); F82 in
+  `cases_providers.py`; F90, F92 and F93 in `cases_news_b.py` (with the cases they supersede updated); F71 in
+  `scripts/test_sec_fact_payloads.py`; F76 in `scripts/test_release_402_worker.py`; the Python-only fixes in
+  `scripts/test_release_402_python.py`.
 - **Rollback:** redeploy 4.0.1.
 
 ## recentUpgradeCount30d Without Rating History (4.0.1)

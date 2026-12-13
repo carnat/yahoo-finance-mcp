@@ -16,6 +16,7 @@ import urllib.request as _urlrequest
 import urllib.error as _urlerror
 
 from yfmcp import url_policy as _url_policy
+from yfmcp.envelope import _clean_provider_message
 from yfmcp.util import _to_iso_utc
 from yfmcp.clients.market_providers import _PROVIDER_USER_AGENT
 from yfmcp.news.shared import (
@@ -124,7 +125,7 @@ async def _collect_finnhub_events(
     except Exception as exc:
         warnings.append({
             "code": "SOURCE_UNAVAILABLE",
-            "message": f"Finnhub source unavailable: {exc}",
+            "message": f"Finnhub source unavailable: {_clean_provider_message(str(exc))}",
             "severity": "warning",
         })
         return items, warnings, False, diagnostics

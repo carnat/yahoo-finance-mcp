@@ -11,6 +11,7 @@ import re as _re
 
 import yfinance as yf
 
+from yfmcp.envelope import _clean_provider_message
 from yfmcp.util import _to_iso_utc
 from yfmcp.news.shared import (
     _event_type_from_keywords,
@@ -262,7 +263,7 @@ async def _collect_yahoo_events(
             diagnostics["method"] = _YAHOO_PRESS_RELEASE_METHOD
         raw_news = _yahoo_search_news(ticker)
     except Exception as exc:
-        warnings.append({"code": "SOURCE_UNAVAILABLE", "message": f"Yahoo Finance source unavailable: {exc}", "severity": "warning"})
+        warnings.append({"code": "SOURCE_UNAVAILABLE", "message": f"Yahoo Finance source unavailable: {_clean_provider_message(str(exc))}", "severity": "warning"})
         return _result(items, False)
 
     if identity is None:

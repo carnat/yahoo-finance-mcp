@@ -84,6 +84,7 @@ export interface ToolMeta {
 export interface ErrorDetail {
   code: string;
   message: string;
+  retryable?: boolean;
 }
 
 export interface McpResponse<T = unknown> {
@@ -580,13 +581,18 @@ export function mcpSuccessFromValue(
         : "Tool returned a legacy error envelope without error details.";
       const classified = typeof inner.code === "string" ? null : classifyErrorMessage(errorMessage);
       const errorCode = typeof inner.code === "string" ? inner.code : classified?.code ?? "PROVIDER_ERROR";
+      // A handler's own retryable is kept, in meta and error, as Python keeps it (4.0.2, PY-13).
+      const ownRetryable = !classified && typeof inner.retryable === "boolean" ? inner.retryable : undefined;
       const resp: McpResponse = {
         ok: false,
         data: null,
-        meta: classified ? { ...buildMeta(tool, opts), retryable: classified.retryable } as ToolMeta : buildMeta(tool, opts),
+        meta: classified
+          ? { ...buildMeta(tool, opts), retryable: classified.retryable } as ToolMeta
+          : ownRetryable !== undefined ? { ...buildMeta(tool, opts), retryable: ownRetryable } as ToolMeta : buildMeta(tool, opts),
         error: {
           code: errorCode,
           message: errorMessage,
+          ...(ownRetryable !== undefined ? { retryable: ownRetryable } : {}),
         },
       };
       for (const key of ["diagnostics"]) {
@@ -632,6 +638,8 @@ export function mcpFailureResult(
   message: string,
   opts?: { source?: string; metaExtra?: Record<string, unknown>; diagnostics?: unknown }
 ): ToolResult {
+  // Provider request URLs never reach callers, whichever path built the failure (4.0.2, PY-8).
+  message = cleanProviderMessage(message);
   if (!envelopeV2Enabled()) {
     return toolResult({
       error: true,

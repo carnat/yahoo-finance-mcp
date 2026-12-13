@@ -903,7 +903,8 @@ CASES += [
                    "lookback_0": {"returned": 5, "status": "OK", "acceptedCount": 12, "collectedCount": 12, "truncatedCount": 7}}),
 ]
 
-# --- date window with explicit dates: the 14-day lookback is always applied (BR-NWS-212, 213, 248) --------------------
+# --- date window: the 14-day lookback applies without a start date; a start date is the lower bound (BR-NWS-212, 213, 248;
+# 4.0.2 PY-7 supersedes the two search cases that pinned the lookback over explicit dates) ---------------------------------
 _WINDOW_ROWS = [_frow(1, days=45, text="Story old"), _frow(2, days=20, text="Story mid"), _frow(3, days=3, text="Story fresh"),
                 _frow(4, days=14, text="Story on the cutoff day"), _frow(5, days=15, text="Story the day before the cutoff"),
                 {"headline": "Story without a timestamp"}]
@@ -919,30 +920,32 @@ CASES += [
         expect={"items": ["Story fresh", "Story on the cutoff day"],
                 "finnhub": {"status": "OK", "rawCount": 6, "acceptedCount": 2, "returnedCount": 2, "rejectedCount": 4,
                             "rejectionCounts": {"DATE_OUTSIDE_WINDOW": 4}}}),
-    # Card 213: search_company_news fixes the lookback at 14 days and AND-s it with start_date, so start_date 2026-09-01 does not
-    # reach the older rows.
+    # Card 213, 4.0.2 (PY-7, completes F93): start_date is the lower bound and the 14-day lookback no longer cuts it, so
+    # start_date 2026-09-01 reaches the row 20 days old; the row 45 days old (08-31) and the undated row are rejected.
+    # Before 4.0.2 only the two rows inside the lookback came back.
     _scenario(
-        "news.window.search_start_date_is_truncated_by_the_14_day_lookback", ["BR-NWS-213", "BR-NWS-248", "BR-NWS-212"],
+        "news.window.search_start_date_is_the_lower_bound", ["BR-NWS-213", "BR-NWS-248", "BR-NWS-212", "PY-7"],
         lambda: server.search_company_news("AAPL", "story", "2026-09-01", "", ["finnhub"], 10),
         'm.yahooFinance.searchCompanyNews("AAPL", "story", "2026-09-01", "", ["finnhub"], 10)',
         env=FINNHUB_ENV, routes=_finnhub(_WINDOW_ROWS),
         select=lambda v: {"items": [i["title"] for i in v["items"]], "matchCount": v["matchCount"], "finnhub": _status_rows(v, "finnhub")},
-        expect={"items": ["Story fresh", "Story on the cutoff day"], "matchCount": 2,
-                "finnhub": {"status": "OK", "rawCount": 6, "acceptedCount": 2, "returnedCount": 2, "rejectedCount": 4,
-                            "rejectionCounts": {"DATE_OUTSIDE_WINDOW": 4}}}),
-    # Card 248: start 2026-07-01, end 2026-09-30, today 2026-10-15: the lookback leaves only 10-01 onward and end_date removes
-    # all of those, so a matching August row is lost and nothing warns. (Finnhub is also asked only for the lookback range.)
+        expect={"items": ["Story fresh", "Story on the cutoff day", "Story the day before the cutoff", "Story mid"], "matchCount": 4,
+                "finnhub": {"status": "OK", "rawCount": 6, "acceptedCount": 4, "returnedCount": 4, "rejectedCount": 2,
+                            "rejectionCounts": {"DATE_OUTSIDE_WINDOW": 2}}}),
+    # Card 248, 4.0.2 (PY-7, completes F93): start 2026-07-01, end 2026-09-30, today 2026-10-15: the matching August row is
+    # kept and the row after end_date is rejected. Before 4.0.2 the lookback from today removed the August row too, and
+    # nothing came back.
     _scenario(
-        "news.window.search_explicit_historical_range_returns_nothing_without_warning", ["BR-NWS-248", "BR-NWS-213"],
+        "news.window.search_explicit_historical_range_keeps_rows_inside_it", ["BR-NWS-248", "BR-NWS-213", "PY-7"],
         lambda: server.search_company_news("MSFT", "acquisition", "2026-07-01", "2026-09-30", ["finnhub"], 10),
         'm.yahooFinance.searchCompanyNews("MSFT", "acquisition", "2026-07-01", "2026-09-30", ["finnhub"], 10)',
         env=FINNHUB_ENV,
         routes=_finnhub([_frow(1, ticker="MSFT", days=30, text="MSFT acquisition Aug"), _frow(2, ticker="MSFT", days=3, text="MSFT acquisition now")]),
         select=lambda v: {"items": [i["title"] for i in v["items"]], "matchCount": v["matchCount"], "status": v.get("status"),
                           "warnings": _warning_codes(v), "finnhub": _status_rows(v, "finnhub")},
-        expect={"items": [], "matchCount": 0, "status": "NOT_FOUND", "warnings": [],
-                "finnhub": {"status": "EMPTY_RESULT", "rawCount": 2, "acceptedCount": 0, "returnedCount": 0, "rejectedCount": 2,
-                            "rejectionCounts": {"DATE_OUTSIDE_WINDOW": 2}}}),
+        expect={"items": ["MSFT acquisition Aug"], "matchCount": 1, "status": None, "warnings": [],
+                "finnhub": {"status": "OK", "rawCount": 2, "acceptedCount": 1, "returnedCount": 1, "rejectedCount": 1,
+                            "rejectionCounts": {"DATE_OUTSIDE_WINDOW": 1}}}),
 ]
 
 

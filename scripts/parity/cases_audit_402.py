@@ -316,3 +316,103 @@ CASES.append(Case(
     routes=_NO_CIK_ROUTES, select=_sec_recent_view,
     # Before 4.0.2: sourceStatus.sec PROVIDER_ERROR with SOURCE_UNAVAILABLE on every call.
     expect={"status": "SOURCE_LIMITED_NOT_FOUND", "sec": "NOT_ELIGIBLE", "warningCodes": ["SOURCE_NOT_ELIGIBLE"]}))
+
+
+# ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════
+# Python-side audit (mcp-python-audit-2026-12-13): fixes that land in both runtimes
+# ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════
+from scripts.parity.cases_neutrality import _worker  # noqa: E402
+from yfmcp.envelope import _mcp_failure  # noqa: E402
+
+
+def _as_dict(v):
+    return json.loads(v) if isinstance(v, str) else v
+
+
+# ── PY-13: a handler's own retryable lands in meta as well as error, in both runtimes ──────────────────────────
+def _retry_view(v) -> dict:
+    v = _as_dict(v)
+    err = v.get("error") or {}
+    return {"ok": v.get("ok"), "code": err.get("code"), "errorRetryable": err.get("retryable"),
+            "metaRetryable": (v.get("meta") or {}).get("retryable")}
+
+
+for _key, _retryable in [("false", False), ("true", True)]:
+    _legacy = json.dumps({"error": True, "code": "TICKER_NOT_FOUND", "message": "No provider data was found for the requested ticker.",
+                          "retryable": _retryable})
+    CASES.append(Case(
+        name=f"audit402py.legacy_error_retryable_{_key}_is_in_meta_and_error", ids=["PY-13"],
+        py=(lambda t=_legacy: _envelope_tool_result("analyze_position_signals", t)),
+        ts={"js": _worker("return JSON.parse(m.response.mcpSuccess(args[0], args[1]));"), "args": ["analyze_position_signals", _legacy],
+            "isolate": True},
+        select=_retry_view,
+        # Before 4.0.2: Python put it in error only, the Worker in neither.
+        expect={"ok": False, "code": "TICKER_NOT_FOUND", "errorRetryable": _retryable, "metaRetryable": _retryable}))
+
+
+# ── PY-8: a failure built with a provider's raw message never carries its URL ──────────────────────────────────
+_RAW_429 = "429 Client Error: Too Many Requests for url: https://query2.finance.yahoo.com/v7/finance/options/AAPL?date=1766016000"
+CASES.append(Case(
+    name="audit402py.mcp_failure_cleans_a_provider_url_from_the_message", ids=["PY-8"],
+    py=lambda: json.loads(_mcp_failure("get_option_chain", "PROVIDER_ERROR", _RAW_429)),
+    ts={"js": _worker("return JSON.parse(m.response.mcpFailure(args[0], args[1], args[2]));"),
+        "args": ["get_option_chain", "PROVIDER_ERROR", _RAW_429], "isolate": True},
+    select=lambda v: {"hasUrl": "https://" in v["error"]["message"], "hasFinanceHost": "finance.yahoo.com" in v["error"]["message"],
+                      "code": v["error"]["code"]},
+    expect={"hasUrl": False, "hasFinanceHost": False, "code": "PROVIDER_ERROR"}))
+
+
+# ── PY-7: explicit dates are the window; the lookback counts back from the end date, not from today ────────────
+from yfmcp.news import shared as _news_shared  # noqa: E402
+
+for _key, _args, _want in [
+    # A start date is the lower bound: a window in the past is not emptied by "today minus 14 days".
+    ("start_and_end_in_the_past", ["2026-01-15T10:00:00Z", "2026-01-01", "2026-01-31", 14], True),
+    # Only an end date: the lookback counts back from it (cutoff 2026-01-18).
+    ("end_only_inside_lookback_from_end", ["2026-01-20T10:00:00Z", "", "2026-02-01", 14], True),
+    ("end_only_outside_lookback_from_end", ["2026-01-10T10:00:00Z", "", "2026-02-01", 14], False),
+    ("after_end_is_out", ["2026-02-02T10:00:00Z", "2026-01-01", "2026-02-01", 14], False),
+    ("before_start_is_out", ["2025-12-31T10:00:00Z", "2026-01-01", "2026-02-01", 14], False),
+]:
+    CASES.append(Case(name=f"audit402py.within_date_window.{_key}", ids=["PY-7", "F93"],
+                      py=(lambda a=_args: _news_shared._within_date_window(*a)),
+                      ts={"module": "newsShared", "fn": "withinDateWindow", "args": _args}, expect=_want))
+
+
+# ── PY-3: extract_sec_filing_fact routes as the Worker does ────────────────────────────────────────────────────
+def _unsupported_view(v: dict) -> dict:
+    err = v.get("error") or {}
+    return {"ok": v.get("ok"), "code": err.get("code"),
+            "aliases": (v.get("meta") or {}).get("supportedXbrlConceptAliases"),
+            "factTypes": (v.get("meta") or {}).get("supportedFactTypes")}
+
+
+_UNSUPPORTED_EXPECT = {
+    "ok": False, "code": "UNSUPPORTED_XBRL_CONCEPT",
+    "aliases": ["CashAndCashEquivalentsAtCarryingValue", "RevenueFromContractWithCustomerExcludingAssessedTax",
+                "RevenueFromContractWithCustomerIncludingAssessedTax", "Revenues", "SalesRevenueNet"],
+    "factTypes": ["cash", "total_revenue", "geographic_revenue", "segment_revenue"]}
+
+CASES += [
+    # Before 4.0.2 Python sent NetIncomeLoss to a geographic revenue lookup; the Worker refused it.
+    _tool_case("audit402py.extract_sec_filing_fact.unsupported_concept_is_refused", "extract_sec_filing_fact",
+               {"ticker": "AAPL", "fact": "NetIncomeLoss"},
+               lambda: server.extract_sec_filing_fact("AAPL", fact="NetIncomeLoss"), _unsupported_view,
+               ids=("PY-3",), expect=_UNSUPPORTED_EXPECT),
+    _tool_case("audit402py.extract_sec_filing_fact.unsupported_concept_as_fact_name_is_refused", "extract_sec_filing_fact",
+               {"ticker": "AAPL", "fact_name": "us-gaap:NetIncomeLoss"},
+               lambda: server.extract_sec_filing_fact("AAPL", fact_name="us-gaap:NetIncomeLoss"), _unsupported_view,
+               ids=("PY-3",), expect=_UNSUPPORTED_EXPECT),
+    # No fact and no region: total revenue (Python used to read geographic revenue with no region).
+    _tool_case("audit402py.extract_sec_filing_fact.no_fact_is_total_revenue", "extract_sec_filing_fact",
+               {"ticker": "GEOX"},
+               lambda: server.extract_sec_filing_fact("GEOX"), _fact_view,
+               routes=GEOX_ROUTES, ids=("PY-3",),
+               expect={"ok": True, "region": None, "value": 500_000_000, "evidenceAccession": GEOX_NEW_10K}),
+    # fact_name "Revenues" maps to total revenue, as the Worker's mappedSecFactType (Python sent it to extract_filing_fact).
+    _tool_case("audit402py.extract_sec_filing_fact.fact_name_revenues_is_total_revenue", "extract_sec_filing_fact",
+               {"ticker": "GEOX", "fact_name": "Revenues"},
+               lambda: server.extract_sec_filing_fact("GEOX", fact_name="Revenues"), _fact_view,
+               routes=GEOX_ROUTES, ids=("PY-3",),
+               expect={"ok": True, "region": None, "value": 500_000_000, "evidenceAccession": GEOX_NEW_10K}),
+]

@@ -107,8 +107,16 @@ def _within_date_window(
         return False
     if end_date and day > end_date:
         return False
-    if lookback_days is not None:
-        cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    # An explicit start date is the lower bound, and an explicit end date anchors the lookback, so a window in the
+    # past is not emptied by a cutoff counted back from today (4.0.2, PY-7: completes F93).
+    if lookback_days is not None and not start_date:
+        anchor = datetime.datetime.now(datetime.timezone.utc)
+        if end_date:
+            try:
+                anchor = datetime.datetime.strptime(end_date[:10], "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
+            except ValueError:
+                pass
+        cutoff = (anchor - datetime.timedelta(days=lookback_days)).strftime("%Y-%m-%d")
         if day < cutoff:
             return False
     return True

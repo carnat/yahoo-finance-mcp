@@ -335,7 +335,7 @@ async def get_financial_statement(
     ]
 
     # pandas uses NaN for missing values; replace with None for valid JSON.
-    df = df.where(pd.notnull(df), None)
+    df = df.astype(object).where(pd.notnull(df), None)  # pandas 3 keeps NaN without astype(object) (4.0.2, PY-1)
     result = json.dumps(df.to_dict(orient="records"))
 
     _tool_cache.set(cache_key, result, _STMT_TTL)
@@ -618,7 +618,9 @@ async def get_analyst_consensus(ticker: str | list[str]) -> str:
     output["warnings"] = warnings
 
     result = json.dumps(output)
-    _tool_cache.set(cache_key, result, _STMT_TTL)
+    # A part that could not be read is not cached, so the retry its warning advises reads it again (4.0.2, PY-9).
+    if not any(w.get("code") == "COMPONENT_FAILED" for w in warnings if isinstance(w, dict)):
+        _tool_cache.set(cache_key, result, _STMT_TTL)
     return result
 
 
@@ -664,7 +666,7 @@ async def get_earnings_analysis(ticker: str) -> str:
             return None
         df = df.reset_index()
         df.columns = [str(c) for c in df.columns]
-        df = df.where(pd.notnull(df), None)
+        df = df.astype(object).where(pd.notnull(df), None)  # pandas 3 keeps NaN without astype(object) (4.0.2, PY-1)
         records = df.to_dict(orient="records")
         for record in records:
             for key, value in record.items():
@@ -679,6 +681,7 @@ async def get_earnings_analysis(ticker: str) -> str:
         "decisionGrade": False,
         "recommendedNextAction": "NONE",
     }
+    component_failed = False
     for key, attr in [
         ("earningsEstimate", "earnings_estimate"),
         ("revenueEstimate", "revenue_estimate"),
@@ -691,6 +694,7 @@ async def get_earnings_analysis(ticker: str) -> str:
             output[key] = _df_to_records(getattr(company, attr))
         except Exception:
             output[key] = None
+            component_failed = True
     # Yahoo's surprisePercent is a decimal ratio (0.0452 = 4.52%); surprisePct is in percent.
     for row in output.get("earningsHistory") or []:
         if isinstance(row, dict):
@@ -703,7 +707,9 @@ async def get_earnings_analysis(ticker: str) -> str:
     output["epsBasis"] = _EPS_BASIS
 
     result = json.dumps(output)
-    _tool_cache.set(cache_key, result, _STMT_TTL)
+    # A part that raised is not cached for 4 hours; the next call reads it again (4.0.2, PY-9).
+    if not component_failed:
+        _tool_cache.set(cache_key, result, _STMT_TTL)
     return result
 
 
@@ -1421,7 +1427,7 @@ async def get_earnings_momentum(
             return None
         df = df.reset_index()
         df.columns = [str(c) for c in df.columns]
-        df = df.where(pd.notnull(df), None)
+        df = df.astype(object).where(pd.notnull(df), None)  # pandas 3 keeps NaN without astype(object) (4.0.2, PY-1)
         return df.to_dict(orient="records")
 
     # Fetch EPS trend and earnings history

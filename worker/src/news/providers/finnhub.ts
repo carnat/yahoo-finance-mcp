@@ -4,7 +4,7 @@
  */
 
 import { providerFetch } from "../../request-context.js";
-import { getWorkerVar } from "../../response.js";
+import { cleanProviderMessage, getWorkerVar } from "../../response.js";
 import { UA } from "../../clients/provider-http.js";
 import { _str } from "../../util.js";
 import {
@@ -137,7 +137,7 @@ export async function collectFinnhubEvents(
     } else if (msg.startsWith("FINNHUB_PROVIDER_CHANGED")) {
       warnings.push({ code: "SOURCE_UNAVAILABLE", message: "Finnhub provider changed: unexpected response format", severity: "warning" });
     } else {
-      warnings.push({ code: "SOURCE_UNAVAILABLE", message: `Finnhub source unavailable: ${msg}`, severity: "warning" });
+      warnings.push({ code: "SOURCE_UNAVAILABLE", message: `Finnhub source unavailable: ${cleanProviderMessage(msg)}`, severity: "warning" });
     }
     return { items, warnings, used: false, diagnostics };
   }
