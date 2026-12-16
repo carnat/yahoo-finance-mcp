@@ -3219,15 +3219,29 @@ F-024, F-026, F-029). Both runtimes change alike.
   The repository is public, so the allowlist is a Worker secret, not a `wrangler.toml` var.
 - **Not included:** per-person rate limits (they need the `USAGE` Durable Object from 2.18.0, still unbound) and
   telemetry for 401s that the OAuth library answers before the Worker records a request.
-- **Owner steps:** create the provider's OAuth app with callback `https://<host>/oauth/callback`; create a KV
-  namespace and add it to `wrangler.toml` as `[[kv_namespaces]] binding = "OAUTH_KV"`; set the Worker secrets
-  `OAUTH_ALLOWED_USERS`, `OAUTH_FULL_ACCESS_USERS` (optional) and the provider's client id and secret, and the var or
-  secret `OAUTH_UPSTREAM`; deploy; add the connector as `https://<host>/mcp` in Claude or ChatGPT. Rotate `MCP_TOKEN`
-  afterwards (Worker secret and GitHub Actions secret): CI canaries still use it.
-- **Tests:** `scripts/test_worker_oauth.py` runs the whole flow in Node against an in-memory KV and a fake provider.
+- **Provider, Cloudflare Access (`OAUTH_UPSTREAM = "access"`, `worker/src/oauth-upstreams.ts`):** an Access for SaaS
+  app with the OIDC protocol. The person types their email and gets a one-time code (or uses any identity provider the
+  Access app allows). The Worker sends PKCE S256 and scope `openid email`, exchanges the code at the team's token
+  endpoint with the client secret, and reads `sub` and `email` from the ID token (issuer, audience and expiry checked;
+  it came straight from Access over TLS) or from `userinfo`. `ACCESS_TEAM_DOMAIN` must be a
+  `<team>.cloudflareaccess.com` host, so a mistyped setting can never send the secret elsewhere. The allowlist holds
+  email addresses. The Access policy decides who can get a code; `OAUTH_ALLOWED_USERS` is checked again on every
+  request, so it is the instant cut-off and also stops strangers if the Access policy is set too wide.
+- **Owner steps:**
+  1. Zero Trust > Access > Applications > Add an application > SaaS, protocol OIDC. Redirect URL
+     `https://<host>/oauth/callback`; turn on PKCE; add a policy that allows the email addresses of the people who
+     may connect (One-time PIN as the login method). Copy the client ID, client secret and the team domain.
+  2. `npx wrangler kv namespace create OAUTH_KV`, then add to `wrangler.toml`:
+     `[[kv_namespaces]]` with `binding = "OAUTH_KV"` and the returned `id`.
+  3. Worker secrets: `ACCESS_TEAM_DOMAIN`, `ACCESS_CLIENT_ID`, `ACCESS_CLIENT_SECRET`, `OAUTH_ALLOWED_USERS` (the same
+     email addresses, comma-separated) and optionally `OAUTH_FULL_ACCESS_USERS`.
+  4. Merge and deploy, then add the connector as `https://<host>/mcp` in Claude or ChatGPT and sign in.
+  5. Rotate `MCP_TOKEN` (Worker secret and GitHub Actions secret): CI canaries still use it.
+  To remove someone, take their address off `OAUTH_ALLOWED_USERS` (immediate) and off the Access policy.
+- **Tests:** `scripts/test_worker_oauth.py` runs the whole flow in Node against an in-memory KV, a fake provider and a fake Cloudflare Access team.
   Node has no `cloudflare:workers` module, so test bundles that include `src/index.ts` alias it to
   `worker/test-shims/cloudflare-workers.mjs`; wrangler builds use the real module.
-- **Rollback:** remove `OAUTH_ALLOWED_USERS` (sign-in turns off at once) or redeploy 4.0.4.
+- **Rollback:** delete the `OAUTH_ALLOWED_USERS` secret (sign-in turns off at once) or redeploy 4.0.4.
 
 ## Invocation Logs Off (4.0.4)
 

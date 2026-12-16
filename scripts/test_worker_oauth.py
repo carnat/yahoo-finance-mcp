@@ -148,24 +148,25 @@ r.register = await send(ENV, "/oauth/register", { method: "POST", headers: { "Co
   body: JSON.stringify({ client_name: "<script>alert(1)</script>Claude", redirect_uris: [CLIENT_REDIRECT], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] }) });
 const clientId = r.register.json?.client_id;
 
-async function authorize(who, decision = "approve") {
+async function authorize(who, decision = "approve", env = ENV) {
   jar.clear();
   const verifier = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
   const q = new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: CLIENT_REDIRECT, code_challenge: await challenge(verifier),
     code_challenge_method: "S256", state: `st-${who}`, scope: "mcp", resource: `${ORIGIN}/mcp` });
   const out = { verifier };
-  out.consent = await send(ENV, `/authorize?${q}`);
+  out.consent = await send(env, `/authorize?${q}`);
   const handle = /name="handle" value="([^"]+)"/.exec(out.consent.text)?.[1];
-  out.approve = await send(ENV, "/authorize", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+  out.approve = await send(env, "/authorize", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ handle, decision }).toString() });
   if (decision !== "approve") return out;
   const up = new URL(out.approve.headers.location);
   out.upstreamHost = up.host;
-  out.callback = await send(ENV, `/oauth/callback?code=code-${who}&state=${encodeURIComponent(up.searchParams.get("state"))}`);
+  out.upstreamUrl = { host: up.host, path: up.pathname, params: Object.fromEntries(up.searchParams.entries()) };
+  out.callback = await send(env, `/oauth/callback?code=code-${who}&state=${encodeURIComponent(up.searchParams.get("state"))}`);
   const back = out.callback.headers.location ? new URL(out.callback.headers.location) : null;
   out.back = back ? { origin: back.origin + back.pathname, state: back.searchParams.get("state"), hasCode: back.searchParams.has("code"), error: back.searchParams.get("error") } : null;
   if (back?.searchParams.get("code")) {
-    out.token = await send(ENV, "/oauth/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    out.token = await send(env, "/oauth/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ grant_type: "authorization_code", code: back.searchParams.get("code"), redirect_uri: CLIENT_REDIRECT, client_id: clientId, code_verifier: verifier, resource: `${ORIGIN}/mcp` }).toString() });
   }
   return out;
@@ -204,8 +205,54 @@ r.activeUnit = {
 oauth.setUpstreamForTests(undefined);
 r.activeUnit.noUpstream = oauth.oauthActive({ OAUTH_KV: kv, OAUTH_ALLOWED_USERS: "alice" });
 
+// ── Cloudflare Access upstream, end to end against a fake Access ──────────
+const ACCESS_SECRET = "sec-access-9f3b2c";
+const ISS = "https://myteam.cloudflareaccess.com/cdn-cgi/access/sso/oidc/cid-123";
+const AENV = { ...ENV, OAUTH_UPSTREAM: "access", ACCESS_TEAM_DOMAIN: "myteam", ACCESS_CLIENT_ID: "cid-123",
+  ACCESS_CLIENT_SECRET: ACCESS_SECRET, OAUTH_ALLOWED_USERS: "carol@example.com, dave@example.com" };
+const jwt = (claims) => `${Buffer.from('{"alg":"RS256"}').toString("base64url")}.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`;
+const now = Math.floor(Date.now() / 1000);
+const ACCESS_CODES = {
+  "code-carol": { id_token: jwt({ iss: ISS, aud: ["cid-123"], exp: now + 300, sub: "carol-sub", email: "Carol@Example.com" }) },
+  "code-dave": { id_token: jwt({ iss: ISS, aud: "cid-123", exp: now + 300, sub: "dave-sub" }), access_token: "at-dave" },
+  "code-erin": { id_token: jwt({ iss: ISS, aud: "cid-123", exp: now + 300, sub: "erin-sub", email: "erin@example.com" }) },
+  "code-forged": { id_token: jwt({ iss: "https://evil.example/oidc", aud: "cid-123", exp: now + 300, sub: "x", email: "carol@example.com" }) },
+};
+const accessCalls = [];
+globalThis.fetch = async (input, init = {}) => {
+  const url = new URL(typeof input === "string" ? input : input.url);
+  if (url.host !== "myteam.cloudflareaccess.com") return new Response("unavailable", { status: 503 });
+  if (url.pathname === "/cdn-cgi/access/sso/oidc/cid-123/token" && init.method === "POST") {
+    const form = new URLSearchParams(String(init.body));
+    accessCalls.push({ path: "token", grant: form.get("grant_type"), secretOk: form.get("client_secret") === ACCESS_SECRET,
+      clientId: form.get("client_id"), redirectUri: form.get("redirect_uri"), hasVerifier: (form.get("code_verifier") ?? "").length >= 43 });
+    const answer = ACCESS_CODES[form.get("code")];
+    return answer ? Response.json({ token_type: "Bearer", ...answer }) : Response.json({ error: "invalid_grant" }, { status: 400 });
+  }
+  if (url.pathname === "/cdn-cgi/access/sso/oidc/cid-123/userinfo") {
+    const auth = new Headers(init.headers).get("Authorization");
+    accessCalls.push({ path: "userinfo", auth });
+    return auth === "Bearer at-dave" ? Response.json({ sub: "dave-sub", email: "dave@example.com" }) : new Response("no", { status: 401 });
+  }
+  return new Response("not found", { status: 404 });
+};
+r.access = {
+  active: oauth.oauthActive(AENV),
+  activeWithoutSecret: oauth.oauthActive({ ...AENV, ACCESS_CLIENT_SECRET: "" }),
+  activeWithForeignHost: oauth.oauthActive({ ...AENV, ACCESS_TEAM_DOMAIN: "login.evil.example" }),
+  hosts: ["myteam", "https://myteam.cloudflareaccess.com/", "MyTeam.CloudflareAccess.com", "evil.example",
+    "myteam.cloudflareaccess.com.evil.example", "http://myteam.cloudflareaccess.com", ""].map((v) => mod.upstreams.accessTeamHost(v)),
+  carol: await authorize("carol", "approve", AENV),
+  dave: await authorize("dave", "approve", AENV),
+  erin: await authorize("erin", "approve", AENV),
+  forged: await authorize("forged", "approve", AENV),
+};
+r.access.carolMcp = await post(AENV, "/mcp", { Authorization: `Bearer ${r.access.carol.token?.json?.access_token}` });
+r.access.calls = accessCalls;
+
+
 r.exchanges = exchanges;
-r.secrets = { accessToken, refreshToken: r.alice.token?.json?.refresh_token ?? null };
+r.secrets = { accessToken, refreshToken: r.alice.token?.json?.refresh_token ?? null, accessSecret: ACCESS_SECRET };
 r.logs = logs;
 r.points = points.map((p) => p.blobs);
 r.everything = everything;
@@ -230,7 +277,8 @@ def _run() -> dict:
         entry = tmp_path / "entry.ts"
         entry.write_text(
             'export { default } from "../src/index.ts";\n'
-            'export * as oauth from "../src/oauth.ts";\n',
+            'export * as oauth from "../src/oauth.ts";\n'
+            'export * as upstreams from "../src/oauth-upstreams.ts";\n',
             encoding="utf-8",
         )
         bundle = tmp_path / "worker.mjs"
@@ -385,10 +433,66 @@ class TestWorkerSignIn(unittest.TestCase):
             if secret:
                 self.assertNotIn(secret, logs)
         self.assertNotIn("alice", logs.lower())
+        for item in (self.r["secrets"]["accessSecret"], "carol", "at-dave", "code-carol"):
+            self.assertNotIn(item, logs.lower() if item == "carol" else logs)
 
     def test_owner_token_never_in_a_response(self):
         for item in self.r["everything"]:
             self.assertNotIn(OWNER, item)
+            self.assertNotIn(self.r["secrets"]["accessSecret"], item)
+
+    # ── Cloudflare Access ──────────────────────────────────────────────────
+
+    def test_access_is_on_only_with_its_secrets_and_a_cloudflare_access_host(self):
+        a = self.r["access"]
+        self.assertTrue(a["active"])
+        self.assertFalse(a["activeWithoutSecret"])
+        self.assertFalse(a["activeWithForeignHost"])
+        self.assertEqual(a["hosts"], ["myteam.cloudflareaccess.com", "myteam.cloudflareaccess.com",
+                                      "myteam.cloudflareaccess.com", None, None, None, None])
+
+    def test_access_sign_in_goes_to_the_team_with_pkce(self):
+        up = self.r["access"]["carol"]["upstreamUrl"]
+        self.assertEqual(up["host"], "myteam.cloudflareaccess.com")
+        self.assertEqual(up["path"], "/cdn-cgi/access/sso/oidc/cid-123/authorization")
+        params = up["params"]
+        self.assertEqual(params["client_id"], "cid-123")
+        self.assertEqual(params["scope"], "openid email")
+        self.assertEqual(params["code_challenge_method"], "S256")
+        self.assertEqual(params["redirect_uri"], "https://mcp.example.test/oauth/callback")
+        self.assertNotIn("client_secret", params)
+
+    def test_access_person_on_the_list_gets_a_working_token(self):
+        carol = self.r["access"]["carol"]
+        self.assertEqual(carol["callback"]["status"], 302, carol["callback"])
+        self.assertTrue(carol["back"]["hasCode"])
+        self.assertEqual(carol["token"]["status"], 200)
+        res = self.r["access"]["carolMcp"]
+        self.assertEqual(res["status"], 200, res)
+        self.assertEqual(json.loads(res["text"]), PING_OK)
+        token_calls = [c for c in self.r["access"]["calls"] if c["path"] == "token"]
+        self.assertTrue(token_calls)
+        for call in token_calls:
+            self.assertEqual(call["grant"], "authorization_code")
+            self.assertTrue(call["secretOk"])
+            self.assertTrue(call["hasVerifier"])
+            self.assertEqual(call["clientId"], "cid-123")
+            self.assertEqual(call["redirectUri"], "https://mcp.example.test/oauth/callback")
+
+    def test_access_email_from_userinfo_when_the_id_token_has_none(self):
+        dave = self.r["access"]["dave"]
+        self.assertTrue(dave["back"]["hasCode"], dave["callback"])
+        self.assertIn({"path": "userinfo", "auth": "Bearer at-dave"}, self.r["access"]["calls"])
+
+    def test_access_email_not_on_the_list_gets_no_code(self):
+        erin = self.r["access"]["erin"]
+        self.assertEqual(erin["callback"]["status"], 403)
+        self.assertNotIn("location", erin["callback"]["headers"])
+
+    def test_access_id_token_from_another_issuer_is_refused(self):
+        forged = self.r["access"]["forged"]
+        self.assertEqual(forged["callback"]["status"], 502)
+        self.assertNotIn("location", forged["callback"]["headers"])
 
 
 if __name__ == "__main__":

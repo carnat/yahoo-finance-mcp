@@ -16,6 +16,10 @@ BUILD_VERSION = ""
 BUILD_DATE = ""
 BUILD_SHA = ""
 DEPLOYED_AT = ""
+# Sign-in provider for /mcp (4.1.0): Cloudflare Access. Sign-in stays off until the
+# OAUTH_KV binding and the secrets OAUTH_ALLOWED_USERS, ACCESS_TEAM_DOMAIN,
+# ACCESS_CLIENT_ID and ACCESS_CLIENT_SECRET are all set.
+OAUTH_UPSTREAM = "access"
 # SEC EDGAR fair-access policy requires a reachable contact in the User-Agent.
 # The deploy workflow passes the EDGAR_CONTACT_EMAIL GitHub Actions secret
 # through as a Worker secret; requests fall back to a placeholder contact

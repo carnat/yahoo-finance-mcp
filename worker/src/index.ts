@@ -63,6 +63,9 @@ export interface Env {
   OAUTH_FULL_ACCESS_USERS?: string;
   /** Sign-in (4.1.0): which outside provider signs people in. */
   OAUTH_UPSTREAM?: string;
+  ACCESS_TEAM_DOMAIN?: string;
+  ACCESS_CLIENT_ID?: string;
+  ACCESS_CLIENT_SECRET?: string;
   [key: string]: unknown;
 }
 
