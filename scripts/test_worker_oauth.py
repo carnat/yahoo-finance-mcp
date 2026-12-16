@@ -249,6 +249,8 @@ r.access = {
 };
 r.access.carolMcp = await post(AENV, "/mcp", { Authorization: `Bearer ${r.access.carol.token?.json?.access_token}` });
 r.access.calls = accessCalls;
+// Everything the sign-in stored, as text: every KV key and value.
+r.kvDump = [...kv.store.entries()].map(([k, e]) => `${k}\n${e.value}\n${JSON.stringify(e.metadata ?? null)}`);
 
 
 r.exchanges = exchanges;
@@ -440,6 +442,26 @@ class TestWorkerSignIn(unittest.TestCase):
         for item in self.r["everything"]:
             self.assertNotIn(OWNER, item)
             self.assertNotIn(self.r["secrets"]["accessSecret"], item)
+
+    def test_no_email_address_in_plain_text_anywhere(self):
+        """Addresses live only inside the library's encrypted grant props: never in a KV key or value,
+        a log line, a telemetry record or a response body."""
+        self.assertTrue(self.r["access"]["carol"]["back"]["hasCode"])
+        places = {
+            "kv": self.r["kvDump"],
+            "logs": self.r["logs"],
+            "telemetry": [json.dumps(p) for p in self.r["points"]],
+            "responses": self.r["everything"],
+        }
+        self.assertTrue(places["kv"])
+        for where, items in places.items():
+            text = "\n".join(items).lower()
+            for address in ("carol@example.com", "dave@example.com", "erin@example.com"):
+                self.assertNotIn(address, text, f"{address} found in {where}")
+                self.assertNotIn(address.split("@")[0] + "%40", text, f"{address} found url-encoded in {where}")
+            for login in ("alice", "mallory"):
+                if where != "responses":
+                    self.assertNotIn(login, text, f"{login} found in {where}")
 
     # ── Cloudflare Access ──────────────────────────────────────────────────
 
