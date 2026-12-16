@@ -22,7 +22,7 @@
  *   Add the URL https://<your-worker>.workers.dev/mcp in Settings → Integrations.
  */
 
-import { identifyCaller, resolveCredential, timingSafeEqual, type CallerIdentity } from "./auth.js";
+import { identifyCaller, resolveCredential, timingSafeEqual, type CallerIdentity, type CredentialTransport } from "./auth.js";
 import { handleMcp } from "./mcp.js";
 import { setEvidenceBucket } from "./evidence-store.js";
 import { getBuildVersion, getServerVersion, setCacheSummaryProvider, setPaidProvidersProvider, setWorkerEnv, getWorkerVar } from "./response.js";
@@ -31,6 +31,8 @@ import { currentCacheSummary, currentRootScope, formatCacheUsage, paidProvidersA
 import { classifyBody, classifyResult, logDispatchStart, newRequestRecord, writeRequestDataPoint, type RequestRecord, type TelemetryDataset } from "./telemetry.js";
 import { markYahooCacheActivity, yahooCacheStats } from "./clients/yahoo.js";
 import { secDocumentCacheStats } from "./clients/edgar.js";
+import { handleOAuth, routesToOAuth } from "./oauth.js";
+import "./oauth-upstreams.js";
 
 /** Durable Object class for per-person key usage (2.18.0); bound as `USAGE` from the activation release on. */
 export { KeyUsage } from "./access-keys.js";
@@ -53,6 +55,14 @@ export interface Env {
   ACCESS_KEYS?: unknown;
   /** Per-person key usage counter (2.18.0): Durable Object namespace of class KeyUsage. */
   USAGE?: unknown;
+  /** Sign-in (4.1.0): KV for the OAuth library's clients, grants and tokens. Sign-in needs it. */
+  OAUTH_KV?: unknown;
+  /** Sign-in (4.1.0): who may sign in, comma or space separated. */
+  OAUTH_ALLOWED_USERS?: string;
+  /** Sign-in (4.1.0): signed-in people who also get the paid providers. */
+  OAUTH_FULL_ACCESS_USERS?: string;
+  /** Sign-in (4.1.0): which outside provider signs people in. */
+  OAUTH_UPSTREAM?: string;
   [key: string]: unknown;
 }
 
@@ -151,7 +161,7 @@ function json(data: unknown, status = 200, extraHeaders: Record<string, string> 
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     // Populate module-level env store so response wrappers and tools
     // can read Cloudflare runtime bindings (e.g. MCP_ENVELOPE_V2).
     setWorkerEnv({
@@ -201,32 +211,48 @@ export default {
       return json(await runAudit());
     }
 
+    // Sign-in (4.1.0): /authorize, /oauth/*, OAuth metadata, and /mcp without the
+    // owner token or a personal key. Off unless OAUTH_KV, the allowlist and an upstream are set.
+    if (routesToOAuth(request, pathname, env)) {
+      const executionContext = ctx ?? { waitUntil() {}, passThroughOnException() {}, props: {} } as unknown as ExecutionContext;
+      return handleOAuth(request, env, executionContext, (req, e, caller) => recordMcp(req, e as Env, "header", async () => caller));
+    }
+
     // MCP endpoint: /mcp, or /mcp/<token> with the credential in the path
     const credential = resolveCredential(request, pathname, env);
     if (credential.route === "mcp") {
-      // One telemetry data point per /mcp request, rejections included (2.11.1).
-      const startedAt = Date.now();
-      const record = newRequestRecord(credential.transport);
-      let response: Response;
-      try {
-        // A failing key store or usage counter throws here: fail closed (500, outcome exception).
-        const caller = await identifyCaller(request, pathname, env, credential.status);
-        response = await serveMcp(request, env, caller, record);
-      } catch (error) {
-        record.outcome = "exception";
-        record.httpStatus = 500;
-        record.body = null;
-        writeRequestDataPoint(env.TELEMETRY, record, startedAt);
-        throw error;
-      }
-      record.httpStatus = response.status;
-      writeRequestDataPoint(env.TELEMETRY, record, startedAt);
-      return response;
+      // A failing key store or usage counter throws in identifyCaller: fail closed (500, outcome exception).
+      return recordMcp(request, env, credential.transport, () => identifyCaller(request, pathname, env, credential.status));
     }
 
     return new Response("Not Found", { status: 404 });
   },
 };
+
+/** One telemetry data point per /mcp request, rejections included (2.11.1). */
+async function recordMcp(
+  request: Request,
+  env: Env,
+  transport: CredentialTransport,
+  identify: () => Promise<CallerIdentity>,
+): Promise<Response> {
+  const startedAt = Date.now();
+  const record = newRequestRecord(transport);
+  let response: Response;
+  try {
+    const caller = await identify();
+    response = await serveMcp(request, env, caller, record);
+  } catch (error) {
+    record.outcome = "exception";
+    record.httpStatus = 500;
+    record.body = null;
+    writeRequestDataPoint(env.TELEMETRY, record, startedAt);
+    throw error;
+  }
+  record.httpStatus = response.status;
+  writeRequestDataPoint(env.TELEMETRY, record, startedAt);
+  return response;
+}
 
 /** Like json(), and keeps the body text on the telemetry record (measured only when the binding is present). */
 function recordedJson(

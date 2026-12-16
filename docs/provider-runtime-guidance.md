@@ -3190,6 +3190,45 @@ F-024, F-026, F-029). Both runtimes change alike.
 - **Tests:** 21 new parity cases in `scripts/parity/cases_audit_2251.py`.
 - **Rollback:** redeploy 2.25.0.
 
+## Sign-In For Each Person (4.1.0)
+
+- **Why:** the owner token is shared and travels in the address (`/mcp/<token>`), where logs kept it (SEC-001, 4.0.4).
+  Sharing the MCP with another person meant handing them that same token. ChatGPT connectors take sign-in (OAuth) or
+  no authentication, and Claude custom connectors send custom headers only as a limited beta, so per-person keys
+  (2.18.0) cannot serve both. Release type: minor. Worker only, as in 2.18.0: the Python server is single-user stdio.
+- **Change:** `worker/src/oauth.ts` adds OAuth 2.1 sign-in on `https://<host>/mcp` with
+  `@cloudflare/workers-oauth-provider` (pinned 1.4.2):
+  - an unauthenticated `/mcp` request gets 401 with `WWW-Authenticate: Bearer resource_metadata=".../.well-known/oauth-protected-resource/mcp", scope="mcp"`;
+  - `/.well-known/oauth-protected-resource[/mcp]` (RFC 9728), `/.well-known/oauth-authorization-server` (RFC 8414),
+    Dynamic Client Registration at `/oauth/register`, tokens at `/oauth/token`, PKCE S256 only;
+  - `/authorize` shows a consent page with the registering client's name (escaped), the redirect host and
+    "Continue with <provider>"; the person then signs in with the outside provider (`/oauth/callback`);
+  - only people on `OAUTH_ALLOWED_USERS` get a code. Others see "This account can't connect" (403). The list is read
+    again on every request, so removing someone stops their existing token at once (legacy `AUTH_REQUIRED` 401);
+  - people on `OAUTH_FULL_ACCESS_USERS` get the paid providers, like a full-access personal key; others do not;
+  - access tokens last an hour; a grant lasts while it is used at least every 30 days. Client ID Metadata Documents
+    are off (they need the `global_fetch_strictly_public` flag), so the library prints one notice saying so at start.
+- **Unchanged while sign-in is on:** the owner token (`Authorization: Bearer` or `/mcp/<token>`) and personal keys
+  (`yfk_...`) are checked as before and never reach the sign-in code, so an existing connector keeps working until it
+  is replaced. `/health`, CORS preflight and tool output are unchanged.
+- **Off until set up:** sign-in is active only when the KV binding `OAUTH_KV` exists, `OAUTH_ALLOWED_USERS` is not
+  empty and the provider named by `OAUTH_UPSTREAM` has its secrets. Without them the Worker answers exactly as 4.0.4:
+  `/authorize` and the metadata paths are 404 and `/mcp` without a credential gets the legacy 401.
+- **Privacy:** the login or email is never logged, put in a response or used as a KV key. Grants are stored under a
+  SHA-256 of the provider's subject; telemetry records `keyId` as the first 8 hex of SHA-256 of `oauth:<subject>`.
+  The repository is public, so the allowlist is a Worker secret, not a `wrangler.toml` var.
+- **Not included:** per-person rate limits (they need the `USAGE` Durable Object from 2.18.0, still unbound) and
+  telemetry for 401s that the OAuth library answers before the Worker records a request.
+- **Owner steps:** create the provider's OAuth app with callback `https://<host>/oauth/callback`; create a KV
+  namespace and add it to `wrangler.toml` as `[[kv_namespaces]] binding = "OAUTH_KV"`; set the Worker secrets
+  `OAUTH_ALLOWED_USERS`, `OAUTH_FULL_ACCESS_USERS` (optional) and the provider's client id and secret, and the var or
+  secret `OAUTH_UPSTREAM`; deploy; add the connector as `https://<host>/mcp` in Claude or ChatGPT. Rotate `MCP_TOKEN`
+  afterwards (Worker secret and GitHub Actions secret): CI canaries still use it.
+- **Tests:** `scripts/test_worker_oauth.py` runs the whole flow in Node against an in-memory KV and a fake provider.
+  Node has no `cloudflare:workers` module, so test bundles that include `src/index.ts` alias it to
+  `worker/test-shims/cloudflare-workers.mjs`; wrangler builds use the real module.
+- **Rollback:** remove `OAUTH_ALLOWED_USERS` (sign-in turns off at once) or redeploy 4.0.4.
+
 ## Invocation Logs Off (4.0.4)
 
 - **Why:** SEC-001 in the full audit of 2026-12-13. With `invocation_logs = true`, Workers Logs stored each request's

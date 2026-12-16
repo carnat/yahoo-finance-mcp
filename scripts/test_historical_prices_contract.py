@@ -23,6 +23,8 @@ from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = ROOT / "worker"
+# Test bundles run in Node, which has no "cloudflare:workers" module.
+CF_WORKERS_SHIM = f"--alias:cloudflare:workers={WORKER / 'test-shims' / 'cloudflare-workers.mjs'}"
 ESBUILD = WORKER / "node_modules" / ".bin" / "esbuild"
 sys.path.insert(0, str(ROOT))
 
@@ -91,7 +93,7 @@ def _run_worker() -> dict:
         entry.write_text('export { default } from "./src/index.ts";\n', encoding="utf-8")
         try:
             subprocess.run(
-                [str(ESBUILD), str(entry), "--bundle", "--format=esm", "--platform=neutral",
+                [str(ESBUILD), str(entry), "--bundle", CF_WORKERS_SHIM, "--format=esm", "--platform=neutral",
                  "--main-fields=module,main", "--external:node:async_hooks", f"--outfile={bundle}", "--log-level=error"],
                 cwd=WORKER, check=True, capture_output=True, text=True, timeout=120,
             )
