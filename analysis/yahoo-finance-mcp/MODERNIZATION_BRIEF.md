@@ -483,10 +483,10 @@ Each R-release is a set of **separately released** behaviour changes that must b
   - [x] R4 is released (2.11.1–2.15.0, complete 2026-10-18).
   - [x] **The telemetry baseline window is captured** (Q10). It runs from 2026-10-17, and the first eligible day is 2026-10-24. Exclude the preview-canary requests (Q3i finding F6). *(2026-10-17 to 2026-10-24, the default baseline in `scripts/compare_telemetry_windows.py`; header-credential canary traffic is excluded.)*
 - **Exit criteria:**
-  - [ ] No `#shared` region remains.
-  - [ ] Zero SEC fetches happen outside the client in either runtime (grep).
-  - [ ] Q3g is released: both runtimes consume `MarketInputs`, and the unused helper is removed or repurposed only after fixtures prove the replacement.
-  - [ ] Harness, acceptance and canaries are green.
+  - [x] No `#shared` region remains. *2026-12-11: unit 2 (3.0.1, #321), unit 3 (3.0.3, #323), unit 4 (3.0.4, #324) and unit 5 (3.0.5, #325) merged 2026-10-29; #325 regenerated the topology with no `shared` region in either god file, and no `#shared` marker is left in `server.py`, `yfmcp/` or `worker/src/` on main (4.0.1).*
+  - [x] Zero SEC fetches happen outside the client in either runtime (grep). *2026-12-11 on main (4.0.1): the only Worker `fetch()` call outside `worker/src/clients/` is the outbound choke point in `request-context.ts`; Python reads outside `yfmcp/clients/` go through `url_policy.urlopen`, and the earnings readers send `https://www.sec.gov/Archives/` URLs to the EDGAR client (`_edgar_get_html` / `edgarReadHtml`).*
+  - [x] Q3g is released: both runtimes consume `MarketInputs`, and the unused helper is removed or repurposed only after fixtures prove the replacement. *3.0.2 (#322, 2026-10-29): Python `_valuation_market_inputs` reads quoteSummary and maps it with the Worker's `market_inputs_from_quote_summary`; `market_inputs_from_yfinance`, `empty_market_inputs` and `_estimate_rows` were removed after the new client test and the snapshot/peers runtime comparison passed.*
+  - [x] Harness, acceptance and canaries are green. *Each unit PR (#321 to #325) passed the parity harness with no expected value changed; `CI` and `Deploy Cloudflare Worker` are green on main at 4.0.1 (64b9a27, 2026-11-14).*
   - [x] Latency and error rates compared against the baseline show no regression beyond agreed bounds. *2026-11-12: PASS over 2026-11-05 to 2026-11-12 per tool (D10 bounds; `telemetry-compare.yml` run 43151956175). The 29 Oct to 5 Nov window failed on `get_market_quote` and `get_price_slope`. The diagnostics (PRs #357 to #360) traced that to the request mix: a few multi-ticker requests and release-day checks on 3.0.0. It was not 429/401 retries, and the code path is unchanged. `get_market_quote` now passes (p50 222 vs 307 ms, 0 % errors). `get_price_slope` is below the 30-request volume floor.*
 - **Relative size: L.**
 - **Risk: High.**
@@ -505,15 +505,15 @@ Each R-release is a set of **separately released** behaviour changes that must b
   7. Python evidence-pack orchestration.
   8. Table router and `schemas.ts`.
 - **Entry criteria, per unit:**
-  - [ ] Its R5 release is live.
+  - [x] Its R5 release is live. *R5 releases 3.0.6 to 3.5.0 (#326 to #335) shipped before the unit moves (3.6.1 to 3.6.8, #337 to #344, 2026-10-31).*
   - [ ] Its P0 IDs are covered (Phase 2).
   - [ ] For fundamentals and providers, the Q7 extraction is folded in.
 - **Exit criteria, per unit:** region gone (topology); harness diff = 0; acceptance and canaries green.
 - **Exit criteria, for the phase:**
-  - [ ] `server.py` has fewer than 1,000 lines.
-  - [ ] `yahoo-finance.ts` is removed or under 500 lines.
-  - [ ] The switch is replaced by a table.
-  - [ ] No function has CCN ≥ 100 (lizard).
+  - [x] `server.py` has fewer than 1,000 lines. *460 lines on main (4.0.1), 2026-12-11.*
+  - [x] `yahoo-finance.ts` is removed or under 500 lines. *348 lines on main (4.0.1), 2026-12-11.*
+  - [x] The switch is replaced by a table. *3.6.8 (#344): tool handler table and `schemas.ts`; `_dispatchTool` went from CCN 146 to 9.*
+  - [x] No function has CCN ≥ 100 (lizard). *3.6.11 (#347, 2026-10-31): `lizard -C 100 -w server.py yfmcp worker/src` exits clean after the three CCN releases (#345 to #347). Not re-measured on later releases.*
 - **Relative size: XL** (holds 75 of the 84 P0 rules).
 - **Risk: High.**
   - Risk 1: P0 logic shifts during the move. *Mitigation:* moves only, harness diff = 0 per P0 ID.
