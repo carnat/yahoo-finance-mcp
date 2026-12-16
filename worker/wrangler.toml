@@ -11,7 +11,7 @@ binding = "CF_VERSION_METADATA"
 [vars]
 MCP_ENVELOPE_V2 = "true"
 MCP_AUTH_MODE = "enforce"
-SERVER_VERSION = "4.0.3"
+SERVER_VERSION = "4.0.4"
 BUILD_VERSION = ""
 BUILD_DATE = ""
 BUILD_SHA = ""
@@ -51,7 +51,10 @@ head_sampling_rate = 1
 enabled = true
 head_sampling_rate = 1
 persist = true
-invocation_logs = true
+# Off on purpose (4.0.4, SEC-001): an invocation log stores the request URL, and the
+# claude.ai connector carries the credential in the path (/mcp/<token>). The
+# Worker's own console lines (telemetry.ts) carry no URL and are still kept.
+invocation_logs = false
 
 [observability.traces]
 enabled = false

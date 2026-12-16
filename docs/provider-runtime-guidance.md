@@ -3190,6 +3190,24 @@ F-024, F-026, F-029). Both runtimes change alike.
 - **Tests:** 21 new parity cases in `scripts/parity/cases_audit_2251.py`.
 - **Rollback:** redeploy 2.25.0.
 
+## Invocation Logs Off (4.0.4)
+
+- **Why:** SEC-001 in the full audit of 2026-12-13. With `invocation_logs = true`, Workers Logs stored each request's
+  URL, and the claude.ai connector sends the credential in the path (`/mcp/<token>`), so the owner token was kept in
+  the account's logs. Release type: patch (config only; no code change, no tool output change).
+- **Change:** `[observability.logs]` `invocation_logs = false` in `worker/wrangler.toml`. Workers Logs stay on for the
+  Worker's own console lines (the `{"t":"yfmcp",...}` dispatch line), which carry no URL, header or argument.
+  A dashboard switch alone does not hold: the next `wrangler versions upload` applies `wrangler.toml` again.
+- **Effect on telemetry:** `scripts/export_telemetry.py` joins each dispatch line to the outcome of its invocation log.
+  Without invocation logs it uses the console event's own `$workers.outcome` where Cloudflare sets one, and otherwise
+  counts the line under "unknown". Analytics Engine counts and outcomes (`yfmcp_telemetry`) are unchanged. Outcomes
+  that the Worker cannot record itself, such as `exceededCpu`, are no longer visible in the daily export.
+- **Owner steps (not in this release):** logs already stored expire on Cloudflare's retention schedule and cannot be
+  removed here, so rotate `MCP_TOKEN`: the Worker secret, the GitHub Actions secret and the claude.ai connector URL.
+  Older versions keep their own secret values and stay reachable through preview URLs while `preview_urls = true`
+  (SEC-004).
+- **Rollback:** set `invocation_logs = true` and redeploy (this logs the path token again).
+
 ## Linear-Time HTML Stripping, raw_text Limit And Redirect Headers (4.0.3)
 
 - **Why:** the two Medium security findings SEC-002 and SEC-003 in the full audit of 2026-12-13. Both runtimes, no new
