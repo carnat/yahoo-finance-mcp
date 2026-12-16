@@ -30,6 +30,8 @@ from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = ROOT / "worker"
+# Test bundles run in Node, which has no "cloudflare:workers" module.
+CF_WORKERS_SHIM = f"--alias:cloudflare:workers={WORKER / 'test-shims' / 'cloudflare-workers.mjs'}"
 ESBUILD = WORKER / "node_modules" / ".bin" / "esbuild"
 MINIFLARE = WORKER / "node_modules" / "miniflare" / "dist" / "src" / "index.js"
 sys.path.insert(0, str(ROOT))
@@ -160,7 +162,7 @@ def _worker_pure() -> dict:
         )
         try:
             subprocess.run(
-                [str(ESBUILD), str(entry), "--bundle", "--format=esm", "--platform=neutral",
+                [str(ESBUILD), str(entry), "--bundle", CF_WORKERS_SHIM, "--format=esm", "--platform=neutral",
                  "--main-fields=module,main", "--external:node:async_hooks", f"--outfile={bundle}", "--log-level=error"],
                 cwd=WORKER, check=True, capture_output=True, text=True, timeout=120,
             )
@@ -414,7 +416,7 @@ def _worker_e2e() -> dict:
         bundle = tmp_path / "index.js"
         entry.write_text(f'export {{ default }} from "{(WORKER / "src" / "index.ts").as_posix()}";\n', encoding="utf-8")
         subprocess.run(
-            [str(ESBUILD), str(entry), "--bundle", "--format=esm", "--platform=neutral",
+            [str(ESBUILD), str(entry), "--bundle", CF_WORKERS_SHIM, "--format=esm", "--platform=neutral",
              "--main-fields=module,main", "--external:node:async_hooks", f"--outfile={bundle}", "--log-level=error"],
             cwd=WORKER, check=True, capture_output=True, text=True, timeout=120,
         )
