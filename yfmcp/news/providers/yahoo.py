@@ -222,13 +222,15 @@ async def _collect_yahoo_events(
 ) -> tuple:
     """Fetch Yahoo Finance items for the given *feed*.
 
-    ``feed="news"`` fetches the general news tab and labels items as
-    ``yahoo_finance_news`` (press-release items from that feed are labelled
-    ``yahoo_finance_press_releases`` automatically via their ``contentType``).
+    Both feeds read Yahoo's news search feed, as the Worker does.
 
-    ``feed="press_releases"`` fetches the press-releases tab directly
-    (requires yfinance ≥ 0.2.x with ``get_news(tab=…)`` support) and labels
-    all returned items as ``yahoo_finance_press_releases``.
+    ``feed="news"`` labels items as ``yahoo_finance_news`` (press-release items
+    from that feed are labelled ``yahoo_finance_press_releases`` via their
+    ``contentType``).
+
+    ``feed="press_releases"`` keeps the issuer's own wire releases from the same
+    feed and labels them ``yahoo_finance_press_releases``. It does not call
+    ``get_news(tab=...)``; see the comment below and docs/upstream-sync.md.
     """
     warnings: list[dict] = []
     items: list[dict] = []
@@ -257,8 +259,10 @@ async def _collect_yahoo_events(
     try:
         company = yf.Ticker(ticker)
         # Yahoo retired the endpoint behind get_news(tab=...) (/xhr/ncp: HTTP 404 for every ticker, and yfinance
-        # returns an empty list), so both feeds read the news search feed the Worker reads; press releases are the
-        # issuer's own wire releases in it (2.5.33).
+        # returned an empty list), so both feeds read the news search feed the Worker reads; press releases are the
+        # issuer's own wire releases in it (2.5.33). yfinance 1.8.0 moved get_news to Yahoo's news GraphQL host,
+        # where the press-releases tab works again; adopting it would change this tool's output and add a provider
+        # host, so it is a planner decision (docs/upstream-sync.md).
         if feed == "press_releases":
             diagnostics["method"] = _YAHOO_PRESS_RELEASE_METHOD
         raw_news = _yahoo_search_news(ticker)

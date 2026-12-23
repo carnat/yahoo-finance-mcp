@@ -1510,7 +1510,9 @@ CASES += [
         [("empty_symbol", lambda: server.get_company_news(["AAPL", ""], 10, 14, []), _call_tool("get_company_news", {"ticker": ["AAPL", ""], "sources": []})),
          ("empty_list", lambda: server.get_company_news([], 10, 14, []), _call_tool("get_company_news", {"ticker": [], "sources": []})),
          ("valid_batch", lambda: server.get_company_news(["AAPL", "MSFT"], 10, 14, []), _call_tool("get_company_news", {"ticker": ["AAPL", "MSFT"], "sources": []})),
-         ("lower_case_ticker", lambda: server.get_company_news("brk.b", 10, 14, []), _call_tool("get_company_news", {"ticker": "brk.b", "sources": []})),
+         # A lower-case symbol with an exchange suffix; class shares such as "brk.b" take the hyphen form at the
+         # dispatcher (4.2.1, cases_upstream_421.py), which this direct handler call does not go through.
+         ("lower_case_ticker", lambda: server.get_company_news("shop.to", 10, 14, []), _call_tool("get_company_news", {"ticker": "shop.to", "sources": []})),
          ("blank_search_query", lambda: server.search_company_news("AAPL", "   ", "", "", []),
           _call_tool("search_company_news", {"ticker": "AAPL", "query": "   ", "sources": []})),
          ("blank_verify_query", lambda: server.verify_company_event("AAPL", " ", "", "", []),
@@ -1519,7 +1521,7 @@ CASES += [
         expect={"empty_symbol": ["INPUT_VALIDATION_ERROR", "ticker is required and must not contain empty symbols."],
                 "empty_list": ["INPUT_VALIDATION_ERROR", "ticker is required and must not contain empty symbols."],
                 "valid_batch": {"batch": {"AAPL": ["AAPL", _NO_NEWS_STATUS], "MSFT": ["MSFT", _NO_NEWS_STATUS]}},
-                "lower_case_ticker": ["ran", "BRK.B"],
+                "lower_case_ticker": ["ran", "SHOP.TO"],
                 "blank_search_query": ["INPUT_VALIDATION_ERROR", "query is required"],
                 "blank_verify_query": ["INPUT_VALIDATION_ERROR", "event_query is required"]}),
     # Cards 240 / 241 (Q3b, 2.12.0): the ticker format (after trim and upper-case; 1-20 characters of A-Z 0-9 . - ^ =) is

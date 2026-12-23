@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from yfmcp.envelope import ErrorCode, _envelope_tool_result, _mcp_failure, _thrown_error_failure
-from yfmcp.validation import TICKER_CAPS, ticker_cap_failure, validate_tool_args
+from yfmcp.validation import TICKER_CAPS, normalize_ticker_args, ticker_cap_failure, validate_tool_args
 
 
 _CATALOG_PATH = Path(__file__).with_name("tool_catalog.json")
@@ -243,6 +243,8 @@ async def _route_grouped_call(
         params = {}
     if not isinstance(params, dict):
         return _input_failure(action, "params must be an object when provided.")
+    # Class-share tickers ("BRK.B") take Yahoo's hyphen form first, as the Worker's dispatcher does (4.2.1).
+    params = normalize_ticker_args(action, params)
     # Ticker caps come before the shape check, as in the Worker (2.12.0, Q3c).
     cap_failure = ticker_cap_failure(action, params)
     if cap_failure is not None:

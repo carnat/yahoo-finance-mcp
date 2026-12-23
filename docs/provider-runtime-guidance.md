@@ -3190,6 +3190,27 @@ F-024, F-026, F-029). Both runtimes change alike.
 - **Tests:** 21 new parity cases in `scripts/parity/cases_audit_2251.py`.
 - **Rollback:** redeploy 2.25.0.
 
+## Upstream and yfinance Reconciliation (4.2.1)
+
+- **Why:** the 2026-12-23 sync against the upstream fork and yfinance 1.8.0/1.9.0 (`docs/upstream-sync.md`). Both
+  runtimes change alike. Release type: patch.
+- **Class-share tickers:** `BRK.B`, `brk/b` and other `<1-6 letters>.<A or B>` or `/` forms take Yahoo's hyphen form
+  (`BRK-B`) in the ticker arguments (`ticker`, `tickers`, `subject`, `peers`) of every public action, before the
+  tool-call gate (upstream b9c1765). Until 4.2.0 the dotted form reached Yahoo, which answered an empty quote that
+  came back as `ok: true` with every field null; the slashed form failed ticker validation. Exchange suffixes
+  (`.TO`, `.L`, `.HK`, `.T`, `.AX`) and other class letters are left as they are. Worker: `normalizeTickerArgs` in the
+  dispatcher. Python: `normalize_ticker_args`, in the expanded-mode wrapper and the grouped router. No warning is
+  added; the tool's own `ticker` field shows the hyphen form.
+- **get_calendar upcoming `earningsDateConfirmed`:** true when Yahoo's `calendarEvents.earnings.isEarningsDateEstimate`
+  is false (plain or `{raw}`) and there is at least one earnings date; false otherwise, as before. `confirmationStatus`
+  stays `UNVERIFIED` and `recommendedNextAction` stays `CHECK_OFFICIAL_RELEASES`: the flag is Yahoo's, not a check of
+  the company's own release.
+- **yfinance 1.9.0 (Python lock, from 1.7.0; curl_cffi 0.17.1, multitasking dropped):** fixes `get_calendar` history
+  mode, where dates after an undated row moved up one row (yfinance #2982), and stores yfinance's cookie cache as JSON
+  instead of pickle. The Worker does not use yfinance.
+- **Tests:** `scripts/parity/cases_upstream_421.py`.
+- **Rollback:** redeploy 4.2.0.
+
 ## Sign-In Hardening (4.2.0)
 
 - **Why:** the four Medium findings and the consent-page note in the 4.1.0 security scan of 2026-12-23

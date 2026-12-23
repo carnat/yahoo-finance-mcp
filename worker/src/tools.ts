@@ -101,7 +101,7 @@ import {
   getThaiFundNav,
   getThaiFundNavBatch,
 } from "./sec-thailand.js";
-import { validateAccession, validateTicker } from "./validate.js";
+import { normalizeClassShareTicker, validateAccession, validateTicker } from "./validate.js";
 import { buildValuationEvidencePack, getConsensusForecastCurve, getEpsRevisions, getEvidenceCut, getEvidenceQuality, listEvidenceCuts } from "./evidence-pack.js";
 import { withAuthorityBoundary } from "./evidence.js";
 import { parseMinAdvUsd } from "./deprecations.js";
@@ -671,6 +671,30 @@ function tickerCapFailure(name: string, args: Record<string, unknown>): string |
 }
 
 const PUBLIC_ACTIONS = new Set(TOOLS.map((tool) => tool.name));
+
+/**
+ * The call's arguments with dotted or slashed US class-share tickers in the ticker arguments rewritten to Yahoo's
+ * hyphen form (4.2.1); the caller's object is not changed. Mirrors Python `normalize_ticker_args`.
+ */
+export function normalizeTickerArgs(name: string, args: Record<string, unknown>): Record<string, unknown> {
+  if (!PUBLIC_ACTIONS.has(name)) return args;
+  let out: Record<string, unknown> | null = null;
+  for (const arg of TICKER_ARGS) {
+    const value = args[arg];
+    let next: unknown = value;
+    if (typeof value === "string") {
+      next = normalizeClassShareTicker(value);
+    } else if (Array.isArray(value)) {
+      const items = value.map((item) => (typeof item === "string" ? normalizeClassShareTicker(item) : item));
+      if (items.some((item, index) => item !== value[index])) next = items;
+    }
+    if (next !== value) {
+      out ??= { ...args };
+      out[arg] = next;
+    }
+  }
+  return out ?? args;
+}
 
 /**
  * INPUT_VALIDATION_ERROR (echoing the caller's raw value) or BATCH_LIMIT_EXCEEDED, else null.
@@ -1328,7 +1352,8 @@ const TOOL_HANDLERS: ReadonlyMap<string, ToolHandler> = new Map<string, ToolHand
   }],
 ]);
 
-async function _dispatchTool(name: string, args: Record<string, unknown>): Promise<string> {
+async function _dispatchTool(name: string, rawArgs: Record<string, unknown>): Promise<string> {
+  const args = normalizeTickerArgs(name, rawArgs);
   const gateFailure = validateToolArgs(name, args);
   if (gateFailure) return gateFailure;
   if (FILING_PERIOD_TOOLS.has(name) && args.period != null && !parseFilingPeriod(String(args.period))) {

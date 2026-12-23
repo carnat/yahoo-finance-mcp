@@ -1001,11 +1001,17 @@ async def get_calendar(ticker: str, mode: Literal["upcoming", "history"] = "upco
     ed_dates = [d for d in earnings_dates if d]
     ex_div = cal.get("exDividendDate")
     div_date = cal.get("dividendDate")
+    # Yahoo's isEarningsDateEstimate (read by yfinance 1.9.0): False means the company announced the date. With no
+    # flag, or no date, the date stays unconfirmed (4.2.1). Mirrors the Worker's getCalendar.
+    estimate_raw = earnings.get("isEarningsDateEstimate")
+    if isinstance(estimate_raw, dict):
+        estimate_raw = estimate_raw.get("raw")
+    estimate = estimate_raw if isinstance(estimate_raw, bool) else None
 
     output = {
         "ticker": ticker,
         "mode": mode,
-        "earningsDateConfirmed": False,
+        "earningsDateConfirmed": estimate is False and bool(ed_dates),
         "earningsDateSource": "YAHOO_CALENDAR" if ed_dates else "UNKNOWN",
         "confirmationStatus": "UNVERIFIED",
         "source": "yahoo_finance",

@@ -18,6 +18,19 @@ _TICKER_RE = _re.compile(r'^[A-Z0-9.\-\^=]{1,20}$')
 _ACCESSION_RE = _re.compile(r'^[0-9]{10}-[0-9]{2}-[0-9]{6}$')
 
 
+# A US class share typed with a dot or slash ("BRK.B", "brk/b"): Yahoo and SEC list it with a hyphen ("BRK-B"),
+# and the dotted form came back as an empty success (4.2.1, upstream b9c1765). Only a lone trailing A or B class
+# letter is rewritten; exchange suffixes such as .TO, .L, .HK, .T and .AX are left as they are.
+_CLASS_SHARE_RE = _re.compile(r'^\s*([A-Za-z]{1,6})[./]([AaBb])\s*$')
+
+
+def normalize_class_share_ticker(ticker: str) -> str:
+    """"BRK.B" / "BRK/B" -> "BRK-B"; any other value is returned unchanged. Mirrors the Worker's
+    `normalizeClassShareTicker`."""
+    match = _CLASS_SHARE_RE.match(ticker)
+    return f"{match.group(1).upper()}-{match.group(2).upper()}" if match else ticker
+
+
 def _validate_ticker(ticker: str) -> str | None:
     """Returns an error message if the ticker is invalid, else None."""
     t = ticker.strip().upper()
@@ -113,6 +126,27 @@ def latest_only_period_failure(name: str, args: dict) -> str | None:
         ErrorCode.INPUT_VALIDATION_ERROR,
         f"period supports only \"latest\" for {name}; it reads the latest earnings release. Got '{_js_string(period)}'.",
     )
+
+
+def normalize_ticker_args(name: str, args: dict) -> dict:
+    """The call's arguments with dotted or slashed US class-share tickers in the ticker arguments rewritten to
+    Yahoo's hyphen form (4.2.1); the caller's dict is not changed. Mirrors the Worker's `normalizeTickerArgs`."""
+    if name not in _PUBLIC_ACTIONS or not isinstance(args, dict):
+        return args
+    out: dict | None = None
+    for arg in _TICKER_ARGS:
+        value = args.get(arg)
+        if isinstance(value, str):
+            new_value = normalize_class_share_ticker(value)
+        elif isinstance(value, list):
+            new_value = [normalize_class_share_ticker(item) if isinstance(item, str) else item for item in value]
+        else:
+            continue
+        if new_value != value:
+            if out is None:
+                out = dict(args)
+            out[arg] = new_value
+    return out if out is not None else args
 
 
 def validate_tool_args(name: str, args: dict) -> str | None:

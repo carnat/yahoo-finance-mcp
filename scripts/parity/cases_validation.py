@@ -77,14 +77,14 @@ TICKER_ROWS = [
     ("valid", "get_market_quote", {"ticker": "AAPL"}),
     ("lowercase_whitespace_normalised", "get_market_quote", {"ticker": " brk-b "}),
     ("index_fx_future_forms", "get_market_quote", {"ticker": ["^GSPC", "EURUSD=X", "ES=F", "BTC-USD", "7203.T"]}),
-    ("slash", "list_sec_company_filings", {"ticker": "BRK/B"}),
+    ("slash", "list_sec_company_filings", {"ticker": "BRK/C"}),
     ("comma_string_is_not_split", "get_company_profile", {"ticker": "A,B"}),
     ("empty_string", "get_historical_prices", {"ticker": ""}),
     ("whitespace_only", "get_earnings_analysis", {"ticker": "   "}),
     ("twenty_chars", "get_market_quote", {"ticker": "A" * 20}),
     ("twenty_one_chars", "get_market_quote", {"ticker": "A" * 21}),
     ("raw_value_echoed", "get_historical_prices", {"ticker": " aapl$ "}),
-    ("bad_element_in_array", "get_market_quote", {"ticker": ["AAPL", "BRK/B", "MSFT"]}),
+    ("bad_element_in_array", "get_market_quote", {"ticker": ["AAPL", "BRK/C", "MSFT"]}),
     # Empty or whitespace-only values read as absent; the handler keeps its own empty-value behaviour.
     ("empty_element_in_array", "get_company_news", {"ticker": ["AAPL", ""]}),
     ("blank_peer_elements", "compare_peer_valuations", {"tickers": ["AAPL", "MSFT", " "], "subject": ""}),
@@ -103,21 +103,21 @@ TICKER_ROWS = [
     ("thai_fund_class_not_checked", "get_thai_fund_nav", {"fund_class_name": "SCBSEMI(E)"}),
     ("document_url_not_checked", "get_sec_filing_outline", {"ticker": "AAPL", "document_url": "not a url"}),
     # An unknown tool name is left to the dispatcher ("Unknown tool name.").
-    ("unknown_tool_left_to_dispatcher", "no_such_tool", {"ticker": "BRK/B"}),
+    ("unknown_tool_left_to_dispatcher", "no_such_tool", {"ticker": "BRK/C"}),
 ]
 CASES += [
     gate_case("validation.gate.tickers_subject_peers", ["BR-ENV-007", "Q3b"], TICKER_ROWS, {
         "valid": PASS,
         "lowercase_whitespace_normalised": PASS,
         "index_fx_future_forms": PASS,
-        "slash": reject("list_sec_company_filings", TICKER_MSG.format("BRK/B")),
+        "slash": reject("list_sec_company_filings", TICKER_MSG.format("BRK/C")),
         "comma_string_is_not_split": reject("get_company_profile", TICKER_MSG.format("A,B")),
         "empty_string": PASS,
         "whitespace_only": PASS,
         "twenty_chars": PASS,
         "twenty_one_chars": reject("get_market_quote", TICKER_MSG.format("A" * 21)),
         "raw_value_echoed": reject("get_historical_prices", TICKER_MSG.format(" aapl$ ")),
-        "bad_element_in_array": reject("get_market_quote", TICKER_MSG.format("BRK/B")),
+        "bad_element_in_array": reject("get_market_quote", TICKER_MSG.format("BRK/C")),
         "empty_element_in_array": PASS,
         "blank_peer_elements": PASS,
         "blank_peers": PASS,
@@ -148,7 +148,7 @@ ACCESSION_ROWS = [
     ("absent_optional", "get_sec_filing_index", {"ticker": "AAPL"}),
     # An empty accession reads as absent, as Python's `if accession_number:` call sites treat it today.
     ("empty_reads_as_absent", "get_sec_filing_index", {"ticker": "AAPL", "accession_number": ""}),
-    ("ticker_checked_before_accession", "get_sec_filing_index", {"ticker": "BRK/B", "accession_number": "x"}),
+    ("ticker_checked_before_accession", "get_sec_filing_index", {"ticker": "BRK/C", "accession_number": "x"}),
 ]
 CASES += [
     gate_case("validation.gate.accession_numbers", ["BR-ENV-005", "Q3b"], ACCESSION_ROWS, {
@@ -161,6 +161,6 @@ CASES += [
         "null_optional": PASS,
         "absent_optional": PASS,
         "empty_reads_as_absent": PASS,
-        "ticker_checked_before_accession": reject("get_sec_filing_index", TICKER_MSG.format("BRK/B")),
+        "ticker_checked_before_accession": reject("get_sec_filing_index", TICKER_MSG.format("BRK/C")),
     }),
 ]

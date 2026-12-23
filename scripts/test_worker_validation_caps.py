@@ -85,9 +85,11 @@ function chart(url) {
   }] } };
 }
 let fetches = 0;
+const fetchedUrls = [];
 globalThis.fetch = async (input) => {
   fetches++;
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  fetchedUrls.push(url);
   if (url.includes("/v8/finance/chart/")) return new Response(JSON.stringify(chart(url)), { status: 200, headers: { "Content-Type": "application/json" } });
   return new Response("not found", { status: 404 });
 };
@@ -133,6 +135,16 @@ out.emptyValues = {};
 for (const mode of ["expanded", "grouped"]) {
   out.emptyValues[`${mode}:get_historical_prices`] = await run(mode, "get_historical_prices", { ticker: "  " });
   out.emptyValues[`${mode}:get_company_news`] = await run(mode, "get_company_news", { ticker: ["AAPL", ""], sources: [] });
+}
+
+// Class-share tickers (4.2.1): "brk.b" and "BRK/B" reach Yahoo's chart endpoint as BRK-B in both modes.
+out.classShare = {};
+for (const [mode, ticker] of [["expanded", "brk.b"], ["grouped", "BRK/B"]]) {
+  const mod = await import(`${bundleUrl}?isolate=${++isolate}`);
+  const start = fetchedUrls.length;
+  const r = await run(mode, "get_historical_prices", { ticker, period: "5d", interval: "1d" }, mod);
+  out.classShare[mode] = { ok: r.envelope.ok, chartSymbols: fetchedUrls.slice(start).filter((u) => u.includes("/v8/finance/chart/"))
+    .map((u) => decodeURIComponent(u.split("/v8/finance/chart/")[1].split("?")[0])) };
 }
 
 // The grouped shape checker still enforces schema length (peers maxItems 5).
@@ -275,6 +287,14 @@ class TestGateRejections(unittest.TestCase):
                 self.assertEqual(r[f"{mode}:get_company_news"]["envelope"]["error"]["message"],
                                  "ticker is required and must not contain empty symbols.")
                 self.assertEqual(r[f"{mode}:get_company_news"]["fetches"], 0)
+
+    def test_class_share_tickers_reach_yahoo_in_hyphen_form(self):
+        r = _run()["classShare"]
+        for mode in ("expanded", "grouped"):
+            with self.subTest(mode=mode):
+                self.assertIs(r[mode]["ok"], True)
+                self.assertTrue(r[mode]["chartSymbols"])
+                self.assertEqual(set(r[mode]["chartSymbols"]), {"BRK-B"})
 
     def test_batch_limit_error_shape(self):
         env = _run()["rejected"]["expanded"]["get_market_quote@11"]["envelope"]
