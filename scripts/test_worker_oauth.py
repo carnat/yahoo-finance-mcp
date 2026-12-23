@@ -18,6 +18,7 @@ reaches a log line, and no token reaches the telemetry record.
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -253,6 +254,79 @@ r.access.calls = accessCalls;
 r.kvDump = [...kv.store.entries()].map(([k, e]) => `${k}\n${e.value}\n${JSON.stringify(e.metadata ?? null)}`);
 
 
+// ── 4.2.0 hardening ───────────────────────────────────────────────────────
+function fakeLimiter(allowFirst) {
+  const calls = [];
+  return { calls, async limit({ key }) { calls.push(key); return { success: calls.length <= allowFirst }; } };
+}
+const throwingLimiter = { async limit() { throw new Error("limiter down"); } };
+r.hard = {};
+r.hard.consentCsp = r.access.carol.consent.headers["content-security-policy"];
+r.hard.fakeConsentCsp = r.alice.consent.headers["content-security-policy"];
+r.hard.cspSources = ["https://claude.ai/api/mcp/auth_callback", "http://127.0.0.1:33418/callback", "cursor://anysphere/cb",
+  "javascript:alert(1)", "not a url", "data:text/html,x"].map((u) => oauth.cspSource(u));
+
+// Sign-in pages: 2 allowed per IP, then 429; a failing limiter lets requests through.
+const signin = fakeLimiter(2);
+const LENV = { ...AENV, SIGNIN_LIMITER: signin };
+const regBody = JSON.stringify({ client_name: "x", redirect_uris: [CLIENT_REDIRECT], token_endpoint_auth_method: "none" });
+const ipHeaders = { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.7" };
+r.hard.reg1 = await send(LENV, "/oauth/register", { method: "POST", headers: ipHeaders, body: regBody });
+r.hard.reg2 = await send(LENV, "/oauth/register", { method: "POST", headers: ipHeaders, body: regBody });
+r.hard.reg3 = await send(LENV, "/oauth/register", { method: "POST", headers: ipHeaders, body: regBody });
+r.hard.authorizeLimited = await send(LENV, "/authorize?client_id=x", { headers: { "CF-Connecting-IP": "203.0.113.7" } });
+r.hard.callbackLimited = await send(LENV, "/oauth/callback?code=x&state=y", { headers: { "CF-Connecting-IP": "203.0.113.7" } });
+r.hard.signinKeys = signin.calls;
+r.hard.regWithBrokenLimiter = await send({ ...AENV, SIGNIN_LIMITER: throwingLimiter }, "/oauth/register", { method: "POST", headers: ipHeaders, body: regBody });
+
+// Signed-in callers: per-minute limiter, then the USAGE counter when bound.
+const carolToken = r.access.carol.token?.json?.access_token;
+const caller = fakeLimiter(1);
+const CENV = { ...AENV, MCP_CALLER_LIMITER: caller };
+r.hard.carolFirst = await post(CENV, "/mcp", { Authorization: `Bearer ${carolToken}` });
+r.hard.carolLimited = await post(CENV, "/mcp", { Authorization: `Bearer ${carolToken}` });
+r.hard.callerKeys = caller.calls;
+const counterCalls = [];
+mod.accessKeys.setUsageCounterForTests({ async checkAndIncrement(id, perMinute, daily) {
+  counterCalls.push({ id, perMinute, daily });
+  return counterCalls.length === 1 ? { allowed: true, retryAfterSeconds: 0 } : { allowed: false, retryAfterSeconds: 4242 };
+} });
+r.hard.carolCounted = await post({ ...AENV, OAUTH_DAILY_LIMIT: "50" }, "/mcp", { Authorization: `Bearer ${carolToken}` });
+r.hard.carolDaily = await post(AENV, "/mcp", { Authorization: `Bearer ${carolToken}` });
+r.hard.counterCalls = counterCalls;
+mod.accessKeys.setUsageCounterForTests(undefined);
+
+// Owner cap: off by default, on with OWNER_RATE_LIMIT = "on".
+r.hard.ownerUncapped = await post({ ...OFF, MCP_CALLER_LIMITER: fakeLimiter(0) }, "/mcp", { Authorization: `Bearer ${OWNER}` });
+const ownerLimiter = fakeLimiter(0);
+r.hard.ownerCapped = await post({ ...OFF, OWNER_RATE_LIMIT: "on", MCP_CALLER_LIMITER: ownerLimiter }, "/mcp", { Authorization: `Bearer ${OWNER}` });
+r.hard.ownerKeys = ownerLimiter.calls;
+
+// Token in the address: on by default, off with MCP_PATH_TOKEN = "off".
+const NOPATH = { ...OFF, MCP_PATH_TOKEN: "off" };
+r.hard.pathOff = await post(NOPATH, `/mcp/${OWNER}`);
+r.hard.pathOffHeader = await post(NOPATH, "/mcp", { Authorization: `Bearer ${OWNER}` });
+r.hard.pathOffUnauth = await post(NOPATH, "/mcp");
+r.hard.pathOffWithSignIn = await post({ ...AENV, MCP_PATH_TOKEN: "off" }, `/mcp/${OWNER}`);
+
+// Old preview versions.
+const hoursAgo = (h) => new Date(Date.now() - h * 3_600_000).toISOString();
+const PREVIEW = "https://candidate-123-1-yahoo-finance-mcp.example.workers.dev";
+const PROD = "https://yahoo-finance-mcp.example.workers.dev";
+const meta = (h) => ({ ...OFF, CF_VERSION_METADATA: { id: "v", tag: "t", timestamp: hoursAgo(h) } });
+r.hard.previewOld = await post(meta(3), `${PREVIEW}/mcp`, { Authorization: `Bearer ${OWNER}` });
+r.hard.previewOldHealth = await send(meta(3), `${PREVIEW}/health`);
+r.hard.previewOldPath = await post(meta(3), `${PREVIEW}/mcp/${OWNER}`);
+r.hard.previewNew = await post(meta(0.5), `${PREVIEW}/mcp`, { Authorization: `Bearer ${OWNER}` });
+r.hard.previewLonger = await post({ ...meta(3), PREVIEW_MAX_AGE_HOURS: "6" }, `${PREVIEW}/mcp`, { Authorization: `Bearer ${OWNER}` });
+r.hard.prodOld = await post(meta(500), `${PROD}/mcp`, { Authorization: `Bearer ${OWNER}` });
+r.hard.previewNoMeta = await post(OFF, `${PREVIEW}/mcp`, { Authorization: `Bearer ${OWNER}` });
+r.hard.expiredUnit = {
+  otherWorker: mod.isExpiredPreview("abc-other-worker.example.workers.dev", meta(9), Date.now()),
+  versionHost: mod.isExpiredPreview("0f1e2d3c-yahoo-finance-mcp.example.workers.dev", meta(9), Date.now()),
+  customDomain: mod.isExpiredPreview("mcp.example.com", meta(9), Date.now()),
+};
+
 r.exchanges = exchanges;
 r.secrets = { accessToken, refreshToken: r.alice.token?.json?.refresh_token ?? null, accessSecret: ACCESS_SECRET };
 r.logs = logs;
@@ -280,7 +354,9 @@ def _run() -> dict:
         entry.write_text(
             'export { default } from "../src/index.ts";\n'
             'export * as oauth from "../src/oauth.ts";\n'
-            'export * as upstreams from "../src/oauth-upstreams.ts";\n',
+            'export * as upstreams from "../src/oauth-upstreams.ts";\n'
+            'export * as accessKeys from "../src/access-keys.ts";\n'
+            'export { isExpiredPreview } from "../src/index.ts";\n',
             encoding="utf-8",
         )
         bundle = tmp_path / "worker.mjs"
@@ -463,6 +539,70 @@ class TestWorkerSignIn(unittest.TestCase):
                 if where != "responses":
                     self.assertNotIn(login, text, f"{login} found in {where}")
 
+    # ── 4.2.0 hardening ────────────────────────────────────────────────────
+
+    def test_consent_form_may_post_on_to_the_provider_and_back_to_the_app(self):
+        h = self.r["hard"]
+        self.assertIn("form-action 'self' https://myteam.cloudflareaccess.com https://claude.ai;", h["consentCsp"])
+        self.assertIn("form-action 'self' https://upstream.example.test https://claude.ai;", h["fakeConsentCsp"])
+        self.assertIn("frame-ancestors 'none'", h["consentCsp"])
+        self.assertEqual(h["cspSources"], ["https://claude.ai", "http://127.0.0.1:33418", "cursor:", None, None, None])
+
+    def test_sign_in_pages_are_rate_limited_per_ip(self):
+        h = self.r["hard"]
+        self.assertEqual(h["reg1"]["status"], 201, h["reg1"])
+        self.assertEqual(h["reg2"]["status"], 201)
+        self.assertEqual(h["reg3"]["status"], 429)
+        self.assertEqual(h["reg3"]["headers"]["retry-after"], "60")
+        self.assertEqual(h["reg3"]["json"]["error"], "temporarily_unavailable")
+        self.assertEqual(h["authorizeLimited"]["status"], 429)
+        self.assertIn("Too many tries", h["authorizeLimited"]["text"])
+        self.assertEqual(h["callbackLimited"]["status"], 429)
+        self.assertEqual(set(h["signinKeys"]), {"signin:203.0.113.7"})
+        self.assertEqual(h["regWithBrokenLimiter"]["status"], 201)
+
+    def test_signed_in_callers_are_limited_per_minute_and_per_day(self):
+        h = self.r["hard"]
+        self.assertEqual(h["carolFirst"]["status"], 200, h["carolFirst"])
+        self.assertEqual(h["carolLimited"]["status"], 429)
+        self.assertEqual(h["carolLimited"]["json"]["error"]["data"]["code"], "KEY_RATE_LIMITED")
+        self.assertEqual(h["carolLimited"]["headers"]["retry-after"], "60")
+        self.assertEqual(len(h["callerKeys"]), 2)
+        self.assertRegex(h["callerKeys"][0], r"^caller:[0-9a-f]{8}$")
+        self.assertEqual(h["carolCounted"]["status"], 200)
+        self.assertEqual(h["carolDaily"]["status"], 429)
+        self.assertEqual(h["carolDaily"]["headers"]["retry-after"], "4242")
+        calls = h["counterCalls"]
+        self.assertEqual(calls[0]["id"], "oauth-" + h["callerKeys"][0].split(":")[1])
+        self.assertEqual((calls[0]["perMinute"], calls[0]["daily"]), (60, 50))
+        self.assertEqual((calls[1]["perMinute"], calls[1]["daily"]), (60, 1000))
+
+    def test_owner_token_is_capped_only_when_switched_on(self):
+        h = self.r["hard"]
+        self.assertEqual(h["ownerUncapped"]["status"], 200)
+        self.assertEqual(h["ownerCapped"]["status"], 429)
+        self.assertEqual(h["ownerKeys"], ["caller:owner"])
+
+    def test_token_in_the_address_can_be_switched_off(self):
+        h = self.r["hard"]
+        self.assertEqual(h["pathOff"]["status"], 404)
+        self.assertEqual(h["pathOffWithSignIn"]["status"], 404)
+        self.assertEqual(h["pathOffHeader"]["status"], 200)
+        self.assertEqual(h["pathOffUnauth"]["status"], 401)
+        self.assertNotIn("/mcp/<token>", h["pathOffUnauth"]["text"])
+        self.assertIn("/mcp/<token>", self.r["offUnauth"]["text"])
+        self.served("ownerPath")
+
+    def test_old_preview_versions_answer_403_except_health(self):
+        h = self.r["hard"]
+        for name in ("previewOld", "previewOldPath", "previewNoMeta"):
+            self.assertEqual(h[name]["status"], 403, name)
+            self.assertEqual(h[name]["json"]["error"], "PREVIEW_EXPIRED", name)
+        self.assertEqual(h["previewOldHealth"]["status"], 200)
+        for name in ("previewNew", "previewLonger", "prodOld"):
+            self.assertEqual(h[name]["status"], 200, name)
+        self.assertEqual(h["expiredUnit"], {"otherWorker": False, "versionHost": True, "customDomain": False})
+
     # ── Cloudflare Access ──────────────────────────────────────────────────
 
     def test_access_is_on_only_with_its_secrets_and_a_cloudflare_access_host(self):
@@ -515,6 +655,14 @@ class TestWorkerSignIn(unittest.TestCase):
         forged = self.r["access"]["forged"]
         self.assertEqual(forged["callback"]["status"], 502)
         self.assertNotIn("location", forged["callback"]["headers"])
+
+
+class TestPreviewHostName(unittest.TestCase):
+    def test_preview_host_pattern_uses_the_wrangler_worker_name(self):
+        toml = (WORKER / "wrangler.toml").read_text(encoding="utf-8")
+        name = re.search(r'^name = "([^"]+)"', toml, re.M).group(1)
+        source = (WORKER / "src" / "index.ts").read_text(encoding="utf-8")
+        self.assertIn(f'const WORKER_NAME = "{name}";', source)
 
 
 if __name__ == "__main__":

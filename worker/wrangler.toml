@@ -11,7 +11,7 @@ binding = "CF_VERSION_METADATA"
 [vars]
 MCP_ENVELOPE_V2 = "true"
 MCP_AUTH_MODE = "enforce"
-SERVER_VERSION = "4.1.0"
+SERVER_VERSION = "4.2.0"
 BUILD_VERSION = ""
 BUILD_DATE = ""
 BUILD_SHA = ""
@@ -24,6 +24,26 @@ OAUTH_UPSTREAM = "access"
 # The deploy workflow passes the EDGAR_CONTACT_EMAIL GitHub Actions secret
 # through as a Worker secret; requests fall back to a placeholder contact
 # when it is unset.
+
+# Rate limits (4.2.0), counted per Cloudflare location in 60-second windows, so
+# approximate. SIGNIN_LIMITER: anonymous sign-in pages per IP address.
+# MCP_CALLER_LIMITER: /mcp calls per signed-in person (and the owner token when
+# OWNER_RATE_LIMIT = "on"). namespace_id only has to be unique in the account.
+[[ratelimits]]
+name = "SIGNIN_LIMITER"
+namespace_id = "70401"
+
+  [ratelimits.simple]
+  limit = 20
+  period = 60
+
+[[ratelimits]]
+name = "MCP_CALLER_LIMITER"
+namespace_id = "70402"
+
+  [ratelimits.simple]
+  limit = 60
+  period = 60
 
 # Evidence cuts and daily consensus observations (2.5.0): a private R2 bucket,
 # written once per content-addressed key. Tools run without it and report

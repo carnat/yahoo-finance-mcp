@@ -302,6 +302,11 @@ function resolveStore(env: Record<string, unknown>): AccessKeyStore | null {
   return isKvLike(env.ACCESS_KEYS) ? kvAccessKeyStore(env.ACCESS_KEYS) : null;
 }
 
+/** The usage counter (KeyUsage Durable Object bound as USAGE), or null when unbound. Also meters signed-in callers (4.2.0). */
+export function usageCounterFor(env: Record<string, unknown>): UsageCounter | null {
+  return resolveCounter(env);
+}
+
 function resolveCounter(env: Record<string, unknown>): UsageCounter | null {
   if (injectedCounter !== undefined) return injectedCounter;
   return isDoNamespaceLike(env.USAGE) ? durableObjectUsageCounter(env.USAGE) : null;

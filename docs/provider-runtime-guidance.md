@@ -3190,6 +3190,45 @@ F-024, F-026, F-029). Both runtimes change alike.
 - **Tests:** 21 new parity cases in `scripts/parity/cases_audit_2251.py`.
 - **Rollback:** redeploy 2.25.0.
 
+## Sign-In Hardening (4.2.0)
+
+- **Why:** the four Medium findings and the consent-page note in the 4.1.0 security scan of 2026-12-23
+  (`analysis/`, SEC-01 to SEC-04, SEC-07). Worker only. Release type: minor. Tool output is unchanged.
+- **Consent page and Cloudflare Access:** the consent page's CSP had `form-action 'self'`. Browsers apply
+  `form-action` to the redirects after a form post, so "Continue" (a redirect to `*.cloudflareaccess.com`) and
+  "Cancel" (a redirect to the app) could be blocked. `form-action` now lists `'self'`, the provider's origin and the
+  app's redirect origin (or its scheme for an app scheme such as `cursor:`); `javascript:`, `data:`, `blob:` and
+  `file:` are never listed.
+- **Rate limits (SEC-02, SEC-04):** two Workers Rate Limiting bindings in `wrangler.toml`, counted per Cloudflare
+  location in 60-second windows (approximate):
+  - `SIGNIN_LIMITER`, 20 per minute per IP address on `/oauth/register`, `/authorize` and `/oauth/callback`. Over the
+    limit: 429 with `Retry-After: 60` (an OAuth `temporarily_unavailable` JSON error on `/oauth/register`, a short
+    page elsewhere);
+  - `MCP_CALLER_LIMITER`, 60 `/mcp` calls per minute per signed-in person, keyed by their 8-hex id. Over the limit:
+    the existing 429 `KEY_RATE_LIMITED` with `Retry-After: 60`. The owner token is capped the same way only with
+    `OWNER_RATE_LIMIT = "on"` (off by default: the deploy canaries use it);
+  - a missing binding or a failing limiter never blocks a request.
+- **Daily limit for signed-in people (SEC-04):** when the `KeyUsage` Durable Object is bound as `USAGE`, each
+  signed-in person is also counted there as `oauth-<id>`, with `OAUTH_PER_MINUTE_LIMIT` (default 60) and
+  `OAUTH_DAILY_LIMIT` (default 1,000); a failing counter fails closed, as for personal keys. The binding is not in
+  `wrangler.toml`: adding a Durable Object class needs one `wrangler deploy`, because `wrangler versions upload`
+  (the deploy workflow) refuses versions that change Durable Object classes.
+- **Token in the address (SEC-01):** `MCP_PATH_TOKEN = "off"` turns `/mcp/<token>` off (404, for personal keys too),
+  and the 401 message then names only the header form. Unset, the path form keeps working, so the existing
+  claude.ai connector is unaffected until the owner switches it.
+- **Old preview versions (SEC-03):** preview URLs (`<alias or version>-yahoo-finance-mcp.<subdomain>.workers.dev`)
+  run with production secrets. From 4.2.0 on, a version's preview URLs answer 403 `PREVIEW_EXPIRED` for everything
+  but `/health` once `PREVIEW_MAX_AGE_HOURS` (default 2) have passed since upload, read from
+  `CF_VERSION_METADATA.timestamp`; no timestamp counts as expired. The candidate checks run within minutes of upload.
+  Production hosts, custom domains and rollbacks are unaffected. Versions uploaded before 4.2.0 keep their preview
+  URLs; turning on Cloudflare Access for preview URLs in the dashboard closes those too, but the candidate checks
+  would then need an Access service token.
+- **Client ID Metadata Documents (SEC-07):** set off explicitly (`clientIdMetadataDocumentEnabled: false`), so
+  `/authorize` never fetches a caller-chosen URL.
+- **Tests:** `scripts/test_worker_oauth.py` (33 cases) adds the CSP sources, both limiters (including a failing
+  limiter), the `USAGE` counter, the owner switch, the path switch and preview expiry.
+- **Rollback:** delete the `[[ratelimits]]` blocks (limits off), set `PREVIEW_MAX_AGE_HOURS` high, or redeploy 4.1.0.
+
 ## Sign-In For Each Person (4.1.0)
 
 - **Why:** the owner token is shared and travels in the address (`/mcp/<token>`), where logs kept it (SEC-001, 4.0.4).

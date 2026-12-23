@@ -33,7 +33,8 @@ import {
   type OAuthHelpers,
 } from "@cloudflare/workers-oauth-provider";
 import { timingSafeEqual } from "./auth.js";
-import { ACCESS_KEY_SHAPE } from "./access-keys.js";
+import { ACCESS_KEY_SHAPE, usageCounterFor } from "./access-keys.js";
+import { RATE_LIMIT_RETRY_AFTER_SECONDS, overRateLimit } from "./rate-limit.js";
 import type { CallerIdentity } from "./auth.js";
 
 // ── Configuration ──────────────────────────────────────────────────────────
@@ -160,6 +161,15 @@ async function shortId(subject: string): Promise<string> {
  * request, so removing someone takes effect at once. People on
  * `OAUTH_FULL_ACCESS_USERS` also get the paid providers.
  */
+const DEFAULT_OAUTH_PER_MINUTE_LIMIT = 60;
+const DEFAULT_OAUTH_DAILY_LIMIT = 1000;
+
+/** A positive whole-number setting, or the default when unset or invalid. */
+function limitSetting(value: unknown, fallback: number): number {
+  const n = typeof value === "string" ? Number(value.trim()) : typeof value === "number" ? value : NaN;
+  return Number.isInteger(n) && n > 0 && n <= 1_000_000 ? n : fallback;
+}
+
 export async function oauthCaller(props: unknown, env: Record<string, unknown>): Promise<CallerIdentity> {
   const p = props as Partial<GrantProps> | null;
   if (!p || typeof p.subject !== "string" || !Array.isArray(p.allowKeys)) {
@@ -170,7 +180,23 @@ export async function oauthCaller(props: unknown, env: Record<string, unknown>):
     return { kind: "rejected", keyId: "-", paidProviders: false };
   }
   const paid = matches(parseUserList(env.OAUTH_FULL_ACCESS_USERS), keys);
-  return { kind: "key", keyId: await shortId(p.subject), paidProviders: paid };
+  const keyId = await shortId(p.subject);
+  if (await overRateLimit(env, "MCP_CALLER_LIMITER", `caller:${keyId}`)) {
+    return { kind: "limited", keyId, paidProviders: false, retryAfterSeconds: RATE_LIMIT_RETRY_AFTER_SECONDS };
+  }
+  // Daily limit, once the KeyUsage Durable Object is bound as USAGE. Throws (fail closed) if it fails.
+  const counter = usageCounterFor(env);
+  if (counter) {
+    const decision = await counter.checkAndIncrement(
+      `oauth-${keyId}`,
+      limitSetting(env.OAUTH_PER_MINUTE_LIMIT, DEFAULT_OAUTH_PER_MINUTE_LIMIT),
+      limitSetting(env.OAUTH_DAILY_LIMIT, DEFAULT_OAUTH_DAILY_LIMIT),
+    );
+    if (!decision.allowed) {
+      return { kind: "limited", keyId, paidProviders: false, retryAfterSeconds: decision.retryAfterSeconds };
+    }
+  }
+  return { kind: "key", keyId, paidProviders: paid };
 }
 
 // ── Provider (one per origin, so the resource URL matches the host) ────────
@@ -197,6 +223,8 @@ function providerFor(origin: string, serve: ServeMcp): OAuthProvider<Env> {
         return authorizeRoutes(request as unknown as Request, env);
       },
     },
+    // Client ID Metadata Documents would let /authorize fetch a caller-chosen URL; keep them off.
+    clientIdMetadataDocumentEnabled: false,
     authorizeEndpoint: AUTHORIZE_PATH,
     tokenEndpoint: TOKEN_PATH,
     clientRegistrationEndpoint: REGISTER_PATH,
@@ -218,20 +246,40 @@ function providerFor(origin: string, serve: ServeMcp): OAuthProvider<Env> {
 }
 
 /** Serve a request that `routesToOAuth` claimed. */
-export function handleOAuth(request: Request, env: Env, ctx: ExecutionContext, serve: ServeMcp): Promise<Response> {
-  const origin = new URL(request.url).origin.toLowerCase();
-  return providerFor(origin, serve).fetch(request, env, ctx);
+export async function handleOAuth(request: Request, env: Env, ctx: ExecutionContext, serve: ServeMcp): Promise<Response> {
+  const url = new URL(request.url);
+  if (url.pathname === REGISTER_PATH || url.pathname === AUTHORIZE_PATH || url.pathname === CALLBACK_PATH) {
+    const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+    if (await overRateLimit(env, "SIGNIN_LIMITER", `signin:${ip}`)) return tooManyRequests(url.pathname);
+  }
+  return providerFor(url.origin.toLowerCase(), serve).fetch(request, env, ctx);
+}
+
+function tooManyRequests(pathname: string): Response {
+  const headers = new Headers({ "Retry-After": String(RATE_LIMIT_RETRY_AFTER_SECONDS), "Cache-Control": "no-store" });
+  if (pathname === REGISTER_PATH) {
+    headers.set("Content-Type", "application/json");
+    return new Response(JSON.stringify({
+      error: "temporarily_unavailable",
+      error_description: "Too many sign-in requests from this address. Try again in a minute.",
+    }), { status: 429, headers });
+  }
+  return page("Too many tries", "<p>There were too many sign-in attempts from your network. Wait a minute, then start connecting again from your app.</p>", 429, headers);
 }
 
 // ── /authorize, consent and the upstream round trip ────────────────────────
 
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, ch => `&#${ch.charCodeAt(0)};`);
 
-function page(title: string, body: string, status: number, headers?: Headers): Response {
+function page(title: string, body: string, status: number, headers?: Headers, formTargets: string[] = []): Response {
   const h = headers ?? new Headers();
   h.set("Content-Type", "text/html; charset=utf-8");
   h.set("Cache-Control", "no-store");
-  h.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
+  // Browsers apply form-action to the redirects that follow a form post, so the
+  // consent form also lists where approving (the sign-in provider) and
+  // cancelling (the app's redirect URI) send the browser.
+  const formAction = ["'self'", ...formTargets].join(" ");
+  h.set("Content-Security-Policy", `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'`);
   h.set("X-Frame-Options", "DENY");
   h.set("Referrer-Policy", "no-referrer");
   const html = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">`
@@ -257,6 +305,20 @@ export function consentPage(details: ConsentDescription, handle: string, upstrea
     + `<input type="hidden" name="handle" value="${escapeHtml(handle)}">`
     + `<button name="decision" value="approve">Continue with ${escapeHtml(upstreamName)}</button>`
     + `<button name="decision" value="deny">Cancel</button></form>`;
+}
+
+/** A CSP source for where a URL points: its origin, or its scheme for an app scheme (`myapp:`). */
+export function cspSource(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== "null" && /^https?:\/\/[a-z0-9.\-\[\]:]+$/i.test(parsed.origin)) return parsed.origin.toLowerCase();
+  return /^[a-z][a-z0-9+.\-]*:$/i.test(parsed.protocol) && !/^(javascript|data|blob|file):$/i.test(parsed.protocol)
+    ? parsed.protocol.toLowerCase()
+    : null;
 }
 
 function base64url(bytes: Uint8Array): string {
@@ -291,7 +353,9 @@ async function authorizeRoutes(request: Request, env: Env): Promise<Response> {
       const authRequest: AuthRequest = await oauth.parseAuthRequest(request);
       const details = await oauth.describeConsent(authRequest);
       const consent = await oauth.beginConsent(authRequest);
-      return page("Connect to Yahoo Finance MCP", consentPage(details, consent.handle, upstream.name), 200, consent.headers);
+      const targets = [cspSource(upstream.authorizeUrl(env, { state: "-", codeChallenge: "-", redirectUri: `${origin}${CALLBACK_PATH}` })), cspSource(authRequest.redirectUri)];
+      return page("Connect to Yahoo Finance MCP", consentPage(details, consent.handle, upstream.name), 200, consent.headers,
+        targets.filter((t): t is string => t !== null));
     }
     if (pathname === AUTHORIZE_PATH && request.method === "POST") {
       const form = await request.formData();
