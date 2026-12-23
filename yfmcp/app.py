@@ -35,7 +35,7 @@ except ImportError as exc:  # Q8: no 1.x fallback; fail loudly with the supporte
 from yfmcp.build_info import BUILD_VERSION
 from yfmcp import url_policy
 from yfmcp.envelope import _budget_guarded_result, _envelope_tool_result, _thrown_error_failure
-from yfmcp.validation import TICKER_CAPS, validate_tool_args
+from yfmcp.validation import TICKER_CAPS, normalize_ticker_args, validate_tool_args
 
 _READ_ONLY_ANNOTATION_VALUES = {
     "readOnlyHint": True,
@@ -82,6 +82,8 @@ def _offload_to_thread(fn: Callable[..., Any], tool_name: str) -> Callable[..., 
 
     def run(*args: Any, **kwargs: Any) -> Any:
         with url_policy.invocation_scope():
+            # Class-share tickers ("BRK.B") take Yahoo's hyphen form before the gate and the handler (4.2.1).
+            kwargs = normalize_ticker_args(tool_name, kwargs)
             # The tool-call gate (2.12.0, Q3b/Q3c): central ticker/accession validation and per-tool ticker caps,
             # before any handler code or fetch. Grouped dispatch runs it in tool_groups._route_grouped_call.
             gate_failure = validate_tool_args(tool_name, _call_arguments(fn, args, kwargs))

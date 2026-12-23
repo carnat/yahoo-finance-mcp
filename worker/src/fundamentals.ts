@@ -1031,11 +1031,16 @@ export async function getCalendar(ticker: string, mode: string = "upcoming", lim
 
   const exDiv = cal.exDividendDate as { raw?: number } | null | undefined;
   const divDate = cal.dividendDate as { raw?: number } | null | undefined;
+  // Yahoo's isEarningsDateEstimate (read by yfinance 1.9.0): false means the company announced the date. With no flag,
+  // or no date, the date stays unconfirmed (4.2.1). Mirrors Python get_calendar.
+  const estimateRaw = earnings.isEarningsDateEstimate as boolean | { raw?: unknown } | null | undefined;
+  const estimate = typeof estimateRaw === "boolean" ? estimateRaw : estimateRaw && typeof estimateRaw === "object" && typeof estimateRaw.raw === "boolean" ? estimateRaw.raw : null;
+  const earningsDateConfirmed = estimate === false && earningsDates.some(Boolean);
 
   return JSON.stringify({
     ticker,
     mode,
-    earningsDateConfirmed: false,
+    earningsDateConfirmed,
     earningsDateSource: earningsDates.filter(Boolean).length ? "YAHOO_CALENDAR" : "UNKNOWN",
     confirmationStatus: "UNVERIFIED",
     source: "yahoo_finance",

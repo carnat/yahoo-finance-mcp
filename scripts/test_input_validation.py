@@ -74,10 +74,10 @@ class TestToolCallGate(unittest.TestCase):
         return out, ticker
 
     def test_expanded_rejects_bad_symbol_with_raw_echo_before_any_fetch(self):
-        out, ticker = self._expanded("get_market_quote", ticker=["AAPL", " brk/b "])
+        out, ticker = self._expanded("get_market_quote", ticker=["AAPL", " brk$b "])
         self.assertEqual(out["error"]["code"], "INPUT_VALIDATION_ERROR")
         self.assertEqual(out["meta"]["tool"], "get_market_quote")
-        self.assertIn("' brk/b '", out["error"]["message"])
+        self.assertIn("' brk$b '", out["error"]["message"])
         ticker.assert_not_called()
 
     def test_expanded_cap_plus_one_is_batch_limit_exceeded_before_any_fetch(self):
@@ -94,9 +94,26 @@ class TestToolCallGate(unittest.TestCase):
         out, ticker = self._grouped("stock_pricing", "get_market_quote", {"ticker": [f"T{i}" for i in range(11)]})
         self.assertEqual(out["error"]["code"], "BATCH_LIMIT_EXCEEDED")
         self.assertEqual(out["meta"]["tool"], "get_market_quote")
-        out, ticker = self._grouped("stock_pricing", "get_market_quote", {"ticker": "BRK/B"})
+        out, ticker = self._grouped("stock_pricing", "get_market_quote", {"ticker": "BRK$B"})
         self.assertEqual(out["error"]["code"], "INPUT_VALIDATION_ERROR")
         ticker.assert_not_called()
+
+    def test_class_share_tickers_reach_the_handler_in_hyphen_form(self):
+        """4.2.1 (upstream b9c1765): "brk.b" and "BRK/B" reach Yahoo as "BRK-B", in both tool modes."""
+        from tool_groups import _route_grouped_call
+        from yfmcp.app import build_handler_registry
+
+        seen = []
+
+        def record(symbol, *args, **kwargs):
+            seen.append(symbol)
+            raise RuntimeError("stop before any fetch")
+
+        registry = build_handler_registry(srv.yfinance_server)
+        with patch.object(srv.yf, "Ticker", side_effect=record):
+            asyncio.run(registered_tool_fn("get_company_profile")(ticker="brk.b"))
+            asyncio.run(_route_grouped_call("stock_fundamentals", "get_company_profile", {"ticker": "BRK/B"}, registry))
+        self.assertEqual(seen, ["BRK-B", "BRK-B"])
 
     def test_grouped_accession_is_checked_at_the_gate(self):
         out, ticker = self._grouped("sec_filings", "get_sec_filing_index", {"ticker": "AAPL", "accession_number": "000032019324000123"})
