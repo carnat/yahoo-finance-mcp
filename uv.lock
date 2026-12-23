@@ -1722,7 +1722,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "mcp", extras = ["cli"], specifier = ">=2.2,<3" },
-    { name = "yfinance", specifier = ">=1.4.1" },
+    { name = "yfinance", specifier = ">=1.4.1,<2" },
 ]
 
 [[package]]
