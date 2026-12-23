@@ -2561,13 +2561,17 @@ function ladderAmount(row: Record<string, unknown>): { amount: number; basis: st
   return null;
 }
 
-/** Cash, debt, instruments and maturities at the filing's period end, with the company's own funding statements. */
-export function capitalStructure(input: CapitalStructureInput): Record<string, unknown> {
-  const { source } = input;
-  const doc = source.doc;
-  const periodEnd = doc.documentPeriodEnd;
+type CapitalBalances = {
+  cash: Picked | null;
+  balanceDoc: IxDocument;
+  shortTerm: Picked | null;
+  longTermSecurities: Picked | null;
+  debt: Record<string, unknown> | null;
+};
+
+/** Cash, short-term investments and total debt at the period end, without rounded note figures or restated cash. */
+function capitalBalances(doc: IxDocument, periodEnd: string | null, warnings: Record<string, unknown>[]): CapitalBalances {
   const cash = firstTotal(doc, CASH_CONCEPTS, periodEnd);
-  const warnings: Record<string, unknown>[] = [];
   // Investments and debt are read without rounded note figures or restated cash.
   const balanceDoc = balanceFacts(doc, cash, periodEnd);
   let shortTerm = shortTermInvestments(balanceDoc, periodEnd);
@@ -2608,9 +2612,11 @@ export function capitalStructure(input: CapitalStructureInput): Record<string, u
   } else if (debt?.leases === "INCLUDED") {
     warnings.push({ code: "TOTAL_DEBT_INCLUDES_FINANCE_LEASES", message: `The filing tags debt only with finance leases included and tags no finance-lease liability to take out; total debt ${debt.value} includes finance leases.`, severity: "warning" });
   }
-  const instrumentRows = instruments(doc, periodEnd);
-  if (input.maturityMatches?.length) maturityFromText(instrumentRows, maturityStatements(input.maturityMatches));
-  maturityFromName(instrumentRows, periodEnd);
+  return { cash, balanceDoc, shortTerm, longTermSecurities, debt };
+}
+
+/** Notes on instrument rows: aggregates left out, rows issued after the period end, and how maturities were dated. */
+function instrumentRowWarnings(instrumentRows: Record<string, unknown>[], periodEnd: string | null, warnings: Record<string, unknown>[]): void {
   for (const row of markAggregates(instrumentRows)) {
     warnings.push({ code: "AGGREGATE_ROW_EXCLUDED", message: `${row.instrument} (${ladderAmount(row)!.amount}) equals the sum of ${(row.aggregateOf as string[]).join(", ")}; it is left out of the ladder, coverage and reconciliation so it is not counted twice.`, severity: "info" });
   }
@@ -2632,16 +2638,10 @@ export function capitalStructure(input: CapitalStructureInput): Record<string, u
       warnings.push({ code: "LABEL_DATE_DIFFERS_FROM_MATURITY", message: `${row.instrument} is named for ${labelled![0]} but its tagged maturity is ${row.maturityDate}; the tagged date is used.`, severity: "info" });
     }
   }
-  const ladder = LADDER.map(([concept, bucket, offset]) => {
-    const hit = total(doc, concept, periodEnd);
-    if (!hit) return null;
-    return {
-      bucket,
-      periodThrough: periodEnd && offset > 0 && offset < 6 ? addYears(periodEnd, offset) : null,
-      amount: hit.value,
-      concept: hit.concept,
-    };
-  }).filter((r): r is NonNullable<typeof r> => r != null);
+}
+
+/** Outstanding instrument rows summed by maturity year, with the amounts the year ladder places. */
+function instrumentMaturityLadder(instrumentRows: Record<string, unknown>[]) {
   // Each bucket states its amount's basis; faceAmount sums only rows tagged with a face amount (2.5.24, F-009:
   // it summed carrying amounts under the face name).
   const byYear = new Map<string, { year: string; amount: number; bases: Set<string>; faceAmount: number | null; instruments: string[] }>();
@@ -2666,41 +2666,17 @@ export function capitalStructure(input: CapitalStructureInput): Record<string, u
   const instrumentLadder = [...byYear.values()]
     .sort((a, b) => (a.year < b.year ? -1 : a.year > b.year ? 1 : 0))
     .map((e) => ({ year: e.year, amount: e.amount, amountBasis: e.bases.size === 1 ? [...e.bases][0] : "MIXED", faceAmount: e.faceAmount, instruments: e.instruments }));
-  // How much of total debt the year ladder places, at carrying amounts like total debt, and what it cannot
-  // (2.5.24, F-008: AAOI's ladder held 58.9M of 188.1M with nothing said).
-  const debtValue = debt && typeof debt.value === "number" ? debt.value : null;
-  const unplaced = unplacedRows(instrumentRows).map((r) => ({ instrument: r.instrument, amount: ladderAmount(r)!.amount, amountBasis: ladderAmount(r)!.basis, reason: "NO_MATURITY_DATE" }));
-  const ladderCoverage = {
-    totalDebt: debtValue,
-    ladderedCarryingAmount: laddered,
-    coveragePct: debtValue && debtValue > 0 ? round((laddered / debtValue) * 100, 2) : null,
-    // Every bucket amount on whatever basis it has (face-only ladders like VRT's carry no carrying amounts).
-    ladderedAmount: ladderedAny,
-    ladderedAmountBasis: ladderedBases.size === 0 ? null : ladderedBases.size === 1 ? [...ladderedBases][0] : "MIXED",
-    notLaddered: unplaced,
-  };
-  // No instrument carries its own maturity but the filing tags the principal ladder: the ladder is what is placed,
-  // and coverage at carrying amounts cannot be measured, so it is null, not 0 (2.26.5, F54: AAPL's 10-K).
-  const taggedLadderPlaces = ladderedAny === 0 && ladder.length > 0;
-  if (taggedLadderPlaces) {
-    ladderCoverage.ladderedAmount = ladder.reduce((sum, r) => sum + r.amount, 0);
-    ladderCoverage.ladderedAmountBasis = "TAGGED";
-    ladderCoverage.coveragePct = null;
-    // The tagged ladder places these instruments' principal, so none is "not laddered" (4.0.2, F72).
-    ladderCoverage.notLaddered = [];
-  }
-  // When an outstanding instrument has no maturity and the filing tags no maturity ladder of its own.
-  if (unplaced.length > 0 && ladder.length === 0) {
-    warnings.push({
-      code: "MATURITY_LADDER_INCOMPLETE",
-      // A ladder on face or tagged amounts says so, rather than "places 0" at carrying amounts (2.5.26: VRT).
-      message: `No maturity date for ${unplaced.map((u) => `${u.instrument} (${u.amount})`).join(", ")}; `
-        + (ladderCoverage.ladderedAmountBasis == null || ladderCoverage.ladderedAmountBasis === "CARRYING"
-          ? `the year ladder places ${laddered}${debtValue ? ` of total debt ${debtValue} (${ladderCoverage.coveragePct}%)` : ""}.`
-          : `the year ladder places ${ladderedAny} on a ${ladderCoverage.ladderedAmountBasis} basis (${laddered} at carrying amounts)${debtValue ? ` against total debt ${debtValue}` : ""}.`),
-      severity: "warning",
-    });
-  }
+  return { instrumentLadder, laddered, ladderedAny, ladderedBases };
+}
+
+/** Instrument rows' period-end carrying amounts against total debt and against the balance sheet's convertible line. */
+function reconcileInstruments(
+  instrumentRows: Record<string, unknown>[],
+  debtValue: number | null,
+  balanceDoc: IxDocument,
+  periodEnd: string | null,
+  warnings: Record<string, unknown>[],
+) {
   // Instrument rows' period-end carrying amounts against total debt (2.5.24, F-007: AAOI tags 124.9M principal as
   // the 2030 Notes' carrying amount; the balance sheet carries 129.1M).
   const outstanding = instrumentRows.filter((r) => !NOT_AT_PERIOD_END.has(String(r.status)) && !r.aggregateOf && ladderAmount(r) != null);
@@ -2770,6 +2746,67 @@ export function capitalStructure(input: CapitalStructureInput): Record<string, u
       });
     }
   }
+  return instrumentReconciliation;
+}
+
+/** Cash, debt, instruments and maturities at the filing's period end, with the company's own funding statements. */
+export function capitalStructure(input: CapitalStructureInput): Record<string, unknown> {
+  const { source } = input;
+  const doc = source.doc;
+  const periodEnd = doc.documentPeriodEnd;
+  const warnings: Record<string, unknown>[] = [];
+  const { cash, balanceDoc, shortTerm, longTermSecurities, debt } = capitalBalances(doc, periodEnd, warnings);
+  const instrumentRows = instruments(doc, periodEnd);
+  if (input.maturityMatches?.length) maturityFromText(instrumentRows, maturityStatements(input.maturityMatches));
+  maturityFromName(instrumentRows, periodEnd);
+  instrumentRowWarnings(instrumentRows, periodEnd, warnings);
+  const ladder = LADDER.map(([concept, bucket, offset]) => {
+    const hit = total(doc, concept, periodEnd);
+    if (!hit) return null;
+    return {
+      bucket,
+      periodThrough: periodEnd && offset > 0 && offset < 6 ? addYears(periodEnd, offset) : null,
+      amount: hit.value,
+      concept: hit.concept,
+    };
+  }).filter((r): r is NonNullable<typeof r> => r != null);
+  const { instrumentLadder, laddered, ladderedAny, ladderedBases } = instrumentMaturityLadder(instrumentRows);
+  // How much of total debt the year ladder places, at carrying amounts like total debt, and what it cannot
+  // (2.5.24, F-008: AAOI's ladder held 58.9M of 188.1M with nothing said).
+  const debtValue = debt && typeof debt.value === "number" ? debt.value : null;
+  const unplaced = unplacedRows(instrumentRows).map((r) => ({ instrument: r.instrument, amount: ladderAmount(r)!.amount, amountBasis: ladderAmount(r)!.basis, reason: "NO_MATURITY_DATE" }));
+  const ladderCoverage = {
+    totalDebt: debtValue,
+    ladderedCarryingAmount: laddered,
+    coveragePct: debtValue && debtValue > 0 ? round((laddered / debtValue) * 100, 2) : null,
+    // Every bucket amount on whatever basis it has (face-only ladders like VRT's carry no carrying amounts).
+    ladderedAmount: ladderedAny,
+    ladderedAmountBasis: ladderedBases.size === 0 ? null : ladderedBases.size === 1 ? [...ladderedBases][0] : "MIXED",
+    notLaddered: unplaced,
+  };
+  // No instrument carries its own maturity but the filing tags the principal ladder: the ladder is what is placed,
+  // and coverage at carrying amounts cannot be measured, so it is null, not 0 (2.26.5, F54: AAPL's 10-K).
+  const taggedLadderPlaces = ladderedAny === 0 && ladder.length > 0;
+  if (taggedLadderPlaces) {
+    ladderCoverage.ladderedAmount = ladder.reduce((sum, r) => sum + r.amount, 0);
+    ladderCoverage.ladderedAmountBasis = "TAGGED";
+    ladderCoverage.coveragePct = null;
+    // The tagged ladder places these instruments' principal, so none is "not laddered" (4.0.2, F72).
+    ladderCoverage.notLaddered = [];
+  }
+  // When an outstanding instrument has no maturity and the filing tags no maturity ladder of its own.
+  if (unplaced.length > 0 && ladder.length === 0) {
+    warnings.push({
+      code: "MATURITY_LADDER_INCOMPLETE",
+      // A ladder on face or tagged amounts says so, rather than "places 0" at carrying amounts (2.5.26: VRT).
+      message: `No maturity date for ${unplaced.map((u) => `${u.instrument} (${u.amount})`).join(", ")}; `
+        + (ladderCoverage.ladderedAmountBasis == null || ladderCoverage.ladderedAmountBasis === "CARRYING"
+          ? `the year ladder places ${laddered}${debtValue ? ` of total debt ${debtValue} (${ladderCoverage.coveragePct}%)` : ""}.`
+          : `the year ladder places ${ladderedAny} on a ${ladderCoverage.ladderedAmountBasis} basis (${laddered} at carrying amounts)${debtValue ? ` against total debt ${debtValue}` : ""}.`),
+      severity: "warning",
+    });
+  }
+  const instrumentReconciliation = reconcileInstruments(instrumentRows, debtValue, balanceDoc, periodEnd, warnings);
   // What separates the ladder from total debt: rows it cannot place, and rows whose amounts do not add up to it.
   if (debtValue != null) {
     const unplacedTotal = ladderCoverage.notLaddered.reduce((sum, u) => sum + (u.amount as number), 0);

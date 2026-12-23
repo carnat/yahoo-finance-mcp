@@ -1723,6 +1723,205 @@ export function indexTablesNameRegion(indexPayload: Record<string, unknown>, reg
     && textContainsGeoRegion(`${String(t.title ?? "")} ${words(t.headers)} ${words(t.rowLabels)}`, region));
 }
 
+type ExposureFilingRef = { filingType: string; filingDate: string | null; accessionNumber: string | null; documentUrl: string | null };
+
+/** The revenue-exposure section of extract_exposure, from the revenue exposure read. */
+function revenueExposureSection(
+  revenueResult: PromiseSettledResult<string>,
+  idx: Record<string, unknown>,
+  topic: string,
+  topicLower: string,
+  hasSynonym: boolean,
+  ref: ExposureFilingRef,
+) {
+  const { filingType, filingDate, accessionNumber, documentUrl } = ref;
+  // --- Process revenue ---
+  const revenueRaw = revenueResult.status === "fulfilled" ? parseObjectJson(revenueResult.value) : {};
+  let revenueWarnings: unknown[] = Array.isArray(revenueRaw.warnings) ? revenueRaw.warnings : [];
+  const revenueMatches: Record<string, unknown>[] = Array.isArray(revenueRaw.matches)
+    ? (revenueRaw.matches as Record<string, unknown>[]).filter((m) => m && typeof m === "object")
+    : [];
+  const firstRevenue = revenueMatches.length > 0 ? revenueMatches[0] : {};
+  const geoValue: number | null = typeof firstRevenue.value === "number" ? firstRevenue.value : null;
+  const geoDenominator: number | null = typeof firstRevenue.denominator === "number" ? firstRevenue.denominator : null;
+  const geoConf = String(firstRevenue.confidence ?? "LOW").toUpperCase();
+  const geoEvidenceRaw = firstRevenue.evidence;
+  const geoEvidence = Array.isArray(geoEvidenceRaw)
+    ? (geoEvidenceRaw.find((ev) => ev && typeof ev === "object") as Record<string, unknown> | undefined) ?? {}
+    : (geoEvidenceRaw && typeof geoEvidenceRaw === "object" ? geoEvidenceRaw as Record<string, unknown> : {});
+  const revenueStatus = String(revenueRaw.status ?? revenueRaw.code ?? "").toUpperCase();
+  let explicitRevenueStatus = explicitRevenueLimitationStatus(revenueStatus, revenueWarnings);
+  // A failed table parse needs a table to have failed on: when the region is only in the filing's text and no
+  // indexed table names it, the revenue exposure is NOT_FOUND, not a parser failure (2.25.4 audit, F35: AAPL India).
+  if ((explicitRevenueStatus === "EXTRACTION_FAILED" || explicitRevenueStatus === "TABLE_NOT_PARSED")
+      && hasWarningCode(revenueWarnings, "TABLE_NOT_PARSED") && !hasWarningCode(revenueWarnings, "FILING_READ_TRUNCATED")
+      && indexTablesNameRegion(idx, topicLower) === false) {
+    explicitRevenueStatus = null;
+    // The parsed tables simply have no row for the region, so no table failed to parse (2.26.5, F62).
+    revenueWarnings = revenueWarnings.filter((w) => !(w && typeof w === "object" && (w as Record<string, unknown>).code === "TABLE_NOT_PARSED"));
+  }
+  let revStatus: string;
+  if (geoValue != null) {
+    revStatus = "FOUND";
+  } else if (explicitRevenueStatus) {
+    revStatus = explicitRevenueStatus;
+  } else if (revenueStatus === "NOT_DISCLOSED" && hasSynonym) {
+    revStatus = "NOT_DISCLOSED";
+  } else {
+    revStatus = "NOT_FOUND";
+  }
+
+  const revenueExposure: Record<string, unknown> = {
+    status: revStatus,
+    value: geoValue,
+    denominator: geoDenominator,
+    valuePct: geoDenominator != null ? (firstRevenue.valuePct ?? null) : null,
+    valueRatio: geoDenominator != null ? (firstRevenue.valueRatio ?? null) : null,
+    unit: firstRevenue.unit ?? "USD",
+    region: firstRevenue.label ?? topic,
+    period: firstRevenue.period ?? null,
+    extractionMethod: geoValue != null ? "REVENUE_EXPOSURE" : "NONE",
+    confidence: geoValue != null ? (geoConf || "MEDIUM") : (explicitRevenueStatus ?? (geoConf === "NOT_DISCLOSED" ? "LOW" : "LOW")),
+    code: explicitRevenueStatus,
+    evidence: {
+      filingType: revenueRaw.filingType ?? filingType,
+      filingDate: revenueRaw.filingDate ?? filingDate,
+      accessionNumber: revenueRaw.accessionNumber ?? accessionNumber,
+      documentUrl: revenueRaw.documentUrl ?? documentUrl,
+      sectionHeading: geoEvidence.sectionHeading ?? null,
+      sourceRows: Array.isArray(geoEvidence.sourceRows) ? geoEvidence.sourceRows : [],
+      sourceColumns: Array.isArray(geoEvidence.sourceColumns) ? geoEvidence.sourceColumns : [],
+    },
+  };
+  return { revenueExposure, revStatus, explicitRevenueStatus, revenueWarnings };
+}
+
+/** Operational terms that occur near the topic in the filing text. */
+function operationalExposureSection(operationalResult: PromiseSettledResult<string>, topicLower: string) {
+  // --- Process operational exposure ---
+  const opsRaw = operationalResult.status === "fulfilled" && operationalResult.value
+    ? parseObjectJson(operationalResult.value)
+    : {};
+  const opsMatches: Record<string, unknown>[] = Array.isArray(opsRaw.matches)
+    ? (opsRaw.matches as Record<string, unknown>[]).filter((m) => m && typeof m === "object")
+    : [];
+
+  // Scan for operational keyword co-occurrence in text excerpts
+  const opsEvidence: Record<string, unknown>[] = [];
+  const foundOpTerms = new Set<string>();
+  let rejectedOpsNoise = 0;
+  for (const m of opsMatches) {
+    const excerpt = readableExposureExcerpt(
+      m.contextText ?? m.context ?? "",
+      [topicLower],
+      200,
+    );
+    if (!excerpt) {
+      rejectedOpsNoise += 1;
+      continue;
+    }
+    const contextText = excerpt.toLowerCase();
+    for (const opTerm of OPERATIONAL_TERMS) {
+      if (contextText.includes(opTerm)) {
+        foundOpTerms.add(opTerm);
+        if (opsEvidence.length < 5) {
+          opsEvidence.push({
+            term: opTerm,
+            excerpt,
+            section: String(m.sectionHeading ?? ""),
+          });
+        }
+        break;
+      }
+    }
+    if (opsEvidence.length >= 5) break;
+  }
+
+  const operationalExposure: Record<string, unknown> = {
+    status: opsEvidence.length > 0 ? "FOUND" : "NOT_FOUND",
+    terms: Array.from(foundOpTerms),
+    evidence: opsEvidence,
+    rejectedNoiseCount: rejectedOpsNoise,
+  };
+  return { operationalExposure, opsEvidence };
+}
+
+/** Named China entities found in the filing text (China topics only). */
+function entityExposureSection(isChina: boolean, entityResult: PromiseSettledResult<string | null>): Record<string, unknown> {
+  // --- Process entity exposure (China only) ---
+  let entityExposure: Record<string, unknown>;
+  if (isChina && entityResult.status === "fulfilled" && entityResult.value) {
+    const entRaw = parseObjectJson(entityResult.value);
+    const entMatches: Record<string, unknown>[] = Array.isArray(entRaw.matches)
+      ? (entRaw.matches as Record<string, unknown>[]).filter((m) => m && typeof m === "object")
+      : [];
+    const foundEntities = new Set<string>();
+    const entEvidence: Record<string, unknown>[] = [];
+    let rejectedEntityNoise = 0;
+    for (const m of entMatches) {
+      const termLow = String(m.term ?? "").toLowerCase();
+      const excerpt = termLow
+        ? contextualEntityExcerpt(m.contextText ?? m.context ?? "", termLow, 200)
+        : "";
+      if (!termLow || !excerpt) {
+        rejectedEntityNoise += 1;
+        continue;
+      }
+      if (termLow && !foundEntities.has(termLow)) {
+        foundEntities.add(termLow);
+        if (entEvidence.length < 5) {
+          entEvidence.push({
+            entity: String(m.term ?? ""),
+            excerpt,
+            section: String(m.sectionHeading ?? ""),
+          });
+        }
+      }
+      if (entEvidence.length >= 5) break;
+    }
+    entityExposure = {
+      status: entEvidence.length > 0 ? "FOUND" : "NOT_FOUND",
+      entities: Array.from(foundEntities),
+      evidence: entEvidence,
+      rejectedNoiseCount: rejectedEntityNoise,
+    };
+  } else {
+    entityExposure = { status: "NOT_FOUND", entities: [], evidence: [], rejectedNoiseCount: 0 };
+  }
+  return entityExposure;
+}
+
+/** Risk-factor mentions of the topic. */
+function riskFactorExposureSection(includeRiskFactors: boolean, riskResult: PromiseSettledResult<string | null>, topicLower: string): Record<string, unknown> {
+  // --- Process risk factor exposure ---
+  let riskFactorExposure: Record<string, unknown>;
+  if (includeRiskFactors && riskResult.status === "fulfilled" && riskResult.value) {
+    const riskRaw = parseObjectJson(riskResult.value);
+    const riskMatches: Record<string, unknown>[] = Array.isArray(riskRaw.matches)
+      ? (riskRaw.matches as Record<string, unknown>[]).filter((m) => m && typeof m === "object")
+      : [];
+    const riskEvidence = riskMatches
+      .map((m) => {
+        const excerpt = readableExposureExcerpt(
+          m.excerpt ?? m.context ?? m.contextText ?? "",
+          [topicLower],
+          200,
+        );
+        return { excerpt, section: String(m.sectionHeading ?? "Risk Factors") };
+      })
+      .filter((m) => m.excerpt.length > 0)
+      .slice(0, 5);
+    riskFactorExposure = {
+      status: riskEvidence.length > 0 ? "FOUND" : "NOT_FOUND",
+      mentionCount: riskMatches.length,
+      evidence: riskEvidence,
+    };
+  } else {
+    riskFactorExposure = { status: "NOT_FOUND", mentionCount: 0, evidence: [] };
+  }
+  return riskFactorExposure;
+}
+
 export async function extractExposure(
   ticker: string,
   topic: string,
@@ -1776,178 +1975,12 @@ export async function extractExposure(
     riskPromise,
   ]);
 
-  // --- Process revenue ---
-  const revenueRaw = revenueResult.status === "fulfilled" ? parseObjectJson(revenueResult.value) : {};
-  let revenueWarnings: unknown[] = Array.isArray(revenueRaw.warnings) ? revenueRaw.warnings : [];
-  const revenueMatches: Record<string, unknown>[] = Array.isArray(revenueRaw.matches)
-    ? (revenueRaw.matches as Record<string, unknown>[]).filter((m) => m && typeof m === "object")
-    : [];
-  const firstRevenue = revenueMatches.length > 0 ? revenueMatches[0] : {};
-  const geoValue: number | null = typeof firstRevenue.value === "number" ? firstRevenue.value : null;
-  const geoDenominator: number | null = typeof firstRevenue.denominator === "number" ? firstRevenue.denominator : null;
-  const geoConf = String(firstRevenue.confidence ?? "LOW").toUpperCase();
-  const geoEvidenceRaw = firstRevenue.evidence;
-  const geoEvidence = Array.isArray(geoEvidenceRaw)
-    ? (geoEvidenceRaw.find((ev) => ev && typeof ev === "object") as Record<string, unknown> | undefined) ?? {}
-    : (geoEvidenceRaw && typeof geoEvidenceRaw === "object" ? geoEvidenceRaw as Record<string, unknown> : {});
-  const revenueStatus = String(revenueRaw.status ?? revenueRaw.code ?? "").toUpperCase();
-  let explicitRevenueStatus = explicitRevenueLimitationStatus(revenueStatus, revenueWarnings);
-  // A failed table parse needs a table to have failed on: when the region is only in the filing's text and no
-  // indexed table names it, the revenue exposure is NOT_FOUND, not a parser failure (2.25.4 audit, F35: AAPL India).
-  if ((explicitRevenueStatus === "EXTRACTION_FAILED" || explicitRevenueStatus === "TABLE_NOT_PARSED")
-      && hasWarningCode(revenueWarnings, "TABLE_NOT_PARSED") && !hasWarningCode(revenueWarnings, "FILING_READ_TRUNCATED")
-      && indexTablesNameRegion(idx, topicLower) === false) {
-    explicitRevenueStatus = null;
-    // The parsed tables simply have no row for the region, so no table failed to parse (2.26.5, F62).
-    revenueWarnings = revenueWarnings.filter((w) => !(w && typeof w === "object" && (w as Record<string, unknown>).code === "TABLE_NOT_PARSED"));
-  }
-  let revStatus: string;
-  if (geoValue != null) {
-    revStatus = "FOUND";
-  } else if (explicitRevenueStatus) {
-    revStatus = explicitRevenueStatus;
-  } else if (revenueStatus === "NOT_DISCLOSED" && synonymEntry != null) {
-    revStatus = "NOT_DISCLOSED";
-  } else {
-    revStatus = "NOT_FOUND";
-  }
-
-  const revenueExposure: Record<string, unknown> = {
-    status: revStatus,
-    value: geoValue,
-    denominator: geoDenominator,
-    valuePct: geoDenominator != null ? (firstRevenue.valuePct ?? null) : null,
-    valueRatio: geoDenominator != null ? (firstRevenue.valueRatio ?? null) : null,
-    unit: firstRevenue.unit ?? "USD",
-    region: firstRevenue.label ?? topic,
-    period: firstRevenue.period ?? null,
-    extractionMethod: geoValue != null ? "REVENUE_EXPOSURE" : "NONE",
-    confidence: geoValue != null ? (geoConf || "MEDIUM") : (explicitRevenueStatus ?? (geoConf === "NOT_DISCLOSED" ? "LOW" : "LOW")),
-    code: explicitRevenueStatus,
-    evidence: {
-      filingType: revenueRaw.filingType ?? filingType,
-      filingDate: revenueRaw.filingDate ?? filingDate,
-      accessionNumber: revenueRaw.accessionNumber ?? accessionNumber,
-      documentUrl: revenueRaw.documentUrl ?? documentUrl,
-      sectionHeading: geoEvidence.sectionHeading ?? null,
-      sourceRows: Array.isArray(geoEvidence.sourceRows) ? geoEvidence.sourceRows : [],
-      sourceColumns: Array.isArray(geoEvidence.sourceColumns) ? geoEvidence.sourceColumns : [],
-    },
-  };
-
-  // --- Process operational exposure ---
-  const opsRaw = operationalResult.status === "fulfilled" && operationalResult.value
-    ? parseObjectJson(operationalResult.value)
-    : {};
-  const opsMatches: Record<string, unknown>[] = Array.isArray(opsRaw.matches)
-    ? (opsRaw.matches as Record<string, unknown>[]).filter((m) => m && typeof m === "object")
-    : [];
-
-  // Scan for operational keyword co-occurrence in text excerpts
-  const opsEvidence: Record<string, unknown>[] = [];
-  const foundOpTerms = new Set<string>();
-  let rejectedOpsNoise = 0;
-  for (const m of opsMatches) {
-    const excerpt = readableExposureExcerpt(
-      m.contextText ?? m.context ?? "",
-      [topicLower],
-      200,
-    );
-    if (!excerpt) {
-      rejectedOpsNoise += 1;
-      continue;
-    }
-    const contextText = excerpt.toLowerCase();
-    for (const opTerm of OPERATIONAL_TERMS) {
-      if (contextText.includes(opTerm)) {
-        foundOpTerms.add(opTerm);
-        if (opsEvidence.length < 5) {
-          opsEvidence.push({
-            term: opTerm,
-            excerpt,
-            section: String(m.sectionHeading ?? ""),
-          });
-        }
-        break;
-      }
-    }
-    if (opsEvidence.length >= 5) break;
-  }
-
-  const operationalExposure: Record<string, unknown> = {
-    status: opsEvidence.length > 0 ? "FOUND" : "NOT_FOUND",
-    terms: Array.from(foundOpTerms),
-    evidence: opsEvidence,
-    rejectedNoiseCount: rejectedOpsNoise,
-  };
-
-  // --- Process entity exposure (China only) ---
-  let entityExposure: Record<string, unknown>;
-  if (isChina && entityResult.status === "fulfilled" && entityResult.value) {
-    const entRaw = parseObjectJson(entityResult.value);
-    const entMatches: Record<string, unknown>[] = Array.isArray(entRaw.matches)
-      ? (entRaw.matches as Record<string, unknown>[]).filter((m) => m && typeof m === "object")
-      : [];
-    const foundEntities = new Set<string>();
-    const entEvidence: Record<string, unknown>[] = [];
-    let rejectedEntityNoise = 0;
-    for (const m of entMatches) {
-      const termLow = String(m.term ?? "").toLowerCase();
-      const excerpt = termLow
-        ? contextualEntityExcerpt(m.contextText ?? m.context ?? "", termLow, 200)
-        : "";
-      if (!termLow || !excerpt) {
-        rejectedEntityNoise += 1;
-        continue;
-      }
-      if (termLow && !foundEntities.has(termLow)) {
-        foundEntities.add(termLow);
-        if (entEvidence.length < 5) {
-          entEvidence.push({
-            entity: String(m.term ?? ""),
-            excerpt,
-            section: String(m.sectionHeading ?? ""),
-          });
-        }
-      }
-      if (entEvidence.length >= 5) break;
-    }
-    entityExposure = {
-      status: entEvidence.length > 0 ? "FOUND" : "NOT_FOUND",
-      entities: Array.from(foundEntities),
-      evidence: entEvidence,
-      rejectedNoiseCount: rejectedEntityNoise,
-    };
-  } else {
-    entityExposure = { status: "NOT_FOUND", entities: [], evidence: [], rejectedNoiseCount: 0 };
-  }
-
-  // --- Process risk factor exposure ---
-  let riskFactorExposure: Record<string, unknown>;
-  if (includeRiskFactors && riskResult.status === "fulfilled" && riskResult.value) {
-    const riskRaw = parseObjectJson(riskResult.value);
-    const riskMatches: Record<string, unknown>[] = Array.isArray(riskRaw.matches)
-      ? (riskRaw.matches as Record<string, unknown>[]).filter((m) => m && typeof m === "object")
-      : [];
-    const riskEvidence = riskMatches
-      .map((m) => {
-        const excerpt = readableExposureExcerpt(
-          m.excerpt ?? m.context ?? m.contextText ?? "",
-          [topicLower],
-          200,
-        );
-        return { excerpt, section: String(m.sectionHeading ?? "Risk Factors") };
-      })
-      .filter((m) => m.excerpt.length > 0)
-      .slice(0, 5);
-    riskFactorExposure = {
-      status: riskEvidence.length > 0 ? "FOUND" : "NOT_FOUND",
-      mentionCount: riskMatches.length,
-      evidence: riskEvidence,
-    };
-  } else {
-    riskFactorExposure = { status: "NOT_FOUND", mentionCount: 0, evidence: [] };
-  }
+  const { revenueExposure, revStatus, explicitRevenueStatus, revenueWarnings } = revenueExposureSection(
+    revenueResult, idx, topic, topicLower, synonymEntry != null, { filingType, filingDate, accessionNumber, documentUrl },
+  );
+  const { operationalExposure, opsEvidence } = operationalExposureSection(operationalResult, topicLower);
+  const entityExposure = entityExposureSection(isChina, entityResult);
+  const riskFactorExposure = riskFactorExposureSection(includeRiskFactors, riskResult, topicLower);
 
   // --- Determine overallStatus ---
   const nonRevenueFound = (opsEvidence.length > 0) ||
