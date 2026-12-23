@@ -13,3 +13,6 @@ wheels/
 node_modules/
 .claude/*
 !.claude/agents/
+
+# Leftover temp dirs from scripts/test_worker_yahoo_edge_cache.py
+worker/.edge-cache-test-*/
