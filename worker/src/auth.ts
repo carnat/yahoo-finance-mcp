@@ -11,6 +11,7 @@
  */
 
 import { checkPersonalKey } from "./access-keys.js";
+import { RATE_LIMIT_RETRY_AFTER_SECONDS, overRateLimit } from "./rate-limit.js";
 
 export type CredentialTransport = "header" | "path" | "none";
 export type CredentialStatus = "valid" | "invalid" | "absent";
@@ -41,6 +42,14 @@ export function timingSafeEqual(a: string, b: string): boolean {
 /** Replace the credential segment of an /mcp/<token> path with `<redacted>`. */
 export function redactPath(pathname: string): string {
   return pathname.replace(/^(\/mcp\/)[^/]+/, "$1<redacted>");
+}
+
+/**
+ * Whether `/mcp/<token>` is accepted (4.2.0). On unless `MCP_PATH_TOKEN` is
+ * "off"; when off, the path form answers 404 and only the header form works.
+ */
+export function pathTokenEnabled(env: AuthEnv): boolean {
+  return !(typeof env.MCP_PATH_TOKEN === "string" && env.MCP_PATH_TOKEN.trim().toLowerCase() === "off");
 }
 
 function configuredToken(env: AuthEnv): string {
@@ -80,6 +89,8 @@ function readCredential(request: Request, pathname: string, env: AuthEnv): ReadC
   if (pathname !== "/mcp" && !pathMatch) return { route: "other" };
   // With MCP_TOKEN unset or empty the path form does not exist, for personal keys too.
   if (pathMatch && configuredToken(env) === "") return { route: "other" };
+  // With MCP_PATH_TOKEN = "off" the path form does not exist either.
+  if (pathMatch && !pathTokenEnabled(env)) return { route: "other" };
   const headerToken = presentedHeaderToken(request);
   if (headerToken !== null) return { route: "mcp", transport: "header", presented: headerToken };
   if (pathMatch) return { route: "mcp", transport: "path", presented: pathMatch[1] };
@@ -109,7 +120,14 @@ export async function identifyCaller(
   env: AuthEnv,
   status: CredentialStatus,
 ): Promise<CallerIdentity> {
-  if (status === "valid") return { kind: "owner", keyId: "owner", paidProviders: true };
+  if (status === "valid") {
+    // Optional per-minute cap for the owner token (4.2.0), off unless OWNER_RATE_LIMIT = "on".
+    const capped = typeof env.OWNER_RATE_LIMIT === "string" && env.OWNER_RATE_LIMIT.trim().toLowerCase() === "on";
+    if (capped && await overRateLimit(env, "MCP_CALLER_LIMITER", "caller:owner")) {
+      return { kind: "limited", keyId: "owner", paidProviders: false, retryAfterSeconds: RATE_LIMIT_RETRY_AFTER_SECONDS };
+    }
+    return { kind: "owner", keyId: "owner", paidProviders: true };
+  }
   if (status === "absent") return { kind: "anonymous", keyId: "-", paidProviders: true };
   const read = readCredential(request, pathname, env);
   if (read.route !== "mcp" || read.presented === null) return { kind: "rejected", keyId: "-", paidProviders: false };

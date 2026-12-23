@@ -22,7 +22,7 @@
  *   Add the URL https://<your-worker>.workers.dev/mcp in Settings → Integrations.
  */
 
-import { identifyCaller, resolveCredential, timingSafeEqual, type CallerIdentity, type CredentialTransport } from "./auth.js";
+import { identifyCaller, pathTokenEnabled, resolveCredential, timingSafeEqual, type CallerIdentity, type CredentialTransport } from "./auth.js";
 import { handleMcp } from "./mcp.js";
 import { setEvidenceBucket } from "./evidence-store.js";
 import { getBuildVersion, getServerVersion, setCacheSummaryProvider, setPaidProvidersProvider, setWorkerEnv, getWorkerVar } from "./response.js";
@@ -66,6 +66,18 @@ export interface Env {
   ACCESS_TEAM_DOMAIN?: string;
   ACCESS_CLIENT_ID?: string;
   ACCESS_CLIENT_SECRET?: string;
+  /** "off" turns the /mcp/<token> path form off (4.2.0); unset keeps it. */
+  MCP_PATH_TOKEN?: string;
+  /** "on" caps the owner token per minute through MCP_CALLER_LIMITER (4.2.0). */
+  OWNER_RATE_LIMIT?: string;
+  /** Signed-in callers' limits on the USAGE counter, when bound (4.2.0). */
+  OAUTH_PER_MINUTE_LIMIT?: string;
+  OAUTH_DAILY_LIMIT?: string;
+  /** Hours a preview URL keeps working after upload (4.2.0, default 2). */
+  PREVIEW_MAX_AGE_HOURS?: string;
+  /** Rate Limiting bindings (4.2.0): sign-in pages by IP, and /mcp per signed-in person. */
+  SIGNIN_LIMITER?: unknown;
+  MCP_CALLER_LIMITER?: unknown;
   [key: string]: unknown;
 }
 
@@ -119,15 +131,40 @@ const MAX_BODY_BYTES = 1_048_576;
 /** Most tools/call requests accepted in one JSON-RPC batch. */
 const MAX_TOOL_CALLS_PER_BATCH = 1;
 
-const AUTH_REQUIRED_BODY = {
-  jsonrpc: "2.0",
-  id: null,
-  error: {
-    code: -32001,
-    message: "AUTH_REQUIRED: a valid credential is required (Authorization: Bearer <token> or /mcp/<token>).",
-    data: { code: "AUTH_REQUIRED" },
-  },
-};
+/** HTTP 401 body; it names the path form only while `/mcp/<token>` is accepted (MCP_PATH_TOKEN, 4.2.0). */
+function authRequiredBody(env: Env) {
+  return {
+    jsonrpc: "2.0",
+    id: null,
+    error: {
+      code: -32001,
+      message: pathTokenEnabled(env)
+        ? "AUTH_REQUIRED: a valid credential is required (Authorization: Bearer <token> or /mcp/<token>)."
+        : "AUTH_REQUIRED: a valid credential is required (Authorization: Bearer <token>).",
+      data: { code: "AUTH_REQUIRED" },
+    },
+  };
+}
+
+/** The Worker's name in wrangler.toml; preview hosts are `<alias or version>-<name>.<subdomain>.workers.dev`. */
+const WORKER_NAME = "yahoo-finance-mcp";
+const PREVIEW_HOST = new RegExp(`^[a-z0-9-]+-${WORKER_NAME}\\.[a-z0-9-]+\\.workers\\.dev$`);
+const DEFAULT_PREVIEW_MAX_AGE_HOURS = 2;
+
+/**
+ * A preview URL of a version uploaded more than PREVIEW_MAX_AGE_HOURS ago (4.2.0).
+ * Preview URLs run with production secrets, so after the deploy's candidate
+ * checks they answer 403 for everything but /health. Production hosts and
+ * rollbacks are unaffected. Fails closed: no upload time means expired.
+ */
+export function isExpiredPreview(hostname: string, env: Env, nowMs: number): boolean {
+  if (!PREVIEW_HOST.test(hostname.toLowerCase())) return false;
+  const uploaded = Date.parse(String(env.CF_VERSION_METADATA?.timestamp ?? ""));
+  if (!Number.isFinite(uploaded)) return true;
+  const hours = Number(env.PREVIEW_MAX_AGE_HOURS);
+  const maxAgeMs = (Number.isFinite(hours) && hours > 0 ? hours : DEFAULT_PREVIEW_MAX_AGE_HOURS) * 3_600_000;
+  return nowMs - uploaded > maxAgeMs;
+}
 
 /** HTTP 429 body for a personal key over its per-minute or daily limit (2.18.0); the AUTH_REQUIRED shape plus retryAfterSeconds. */
 function keyRateLimitedBody(retryAfterSeconds: number) {
@@ -196,6 +233,14 @@ export default {
         yahooCache: yahooCacheStats(),
         secDocumentCache: secDocumentCacheStats(),
       }, 200, {}, corsHeadersFor(request, "public"));
+    }
+
+    // Old preview versions (4.2.0): nothing but /health once the candidate window has passed.
+    if (isExpiredPreview(new URL(request.url).hostname, env, Date.now())) {
+      return json({
+        error: "PREVIEW_EXPIRED",
+        message: "This preview version has expired. Use the production address.",
+      }, 403, { "Cache-Control": "no-store" });
     }
 
     // Audit endpoint
@@ -286,7 +331,7 @@ async function serveMcp(request: Request, env: Env, caller: CallerIdentity, reco
   record.keyId = caller.keyId;
   // Auth first, so an unauthenticated client learns nothing about limits or methods.
   if (caller.kind === "rejected" || (caller.kind === "anonymous" && authEnforced(env))) {
-    return recordedJson(reject(record, "rejected:auth", "AUTH_REQUIRED"), AUTH_REQUIRED_BODY, 401, { "WWW-Authenticate": 'Bearer realm="yahoo-finance-mcp"' }, cors);
+    return recordedJson(reject(record, "rejected:auth", "AUTH_REQUIRED"), authRequiredBody(env), 401, { "WWW-Authenticate": 'Bearer realm="yahoo-finance-mcp"' }, cors);
   }
   if (caller.kind === "limited") {
     const retryAfter = caller.retryAfterSeconds;
