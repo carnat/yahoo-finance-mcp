@@ -425,6 +425,504 @@ export async function getFilingData(
   return JSON.stringify(p);
 }
 
+const FLOATING_POINT_EPSILON = 1e-9;
+const RATIO_SCALE = 10000;
+const PCT_SCALE = 100;
+const PCT_MULTIPLIER = 100;
+function ratioToPct(ratio: number): number {
+  return Math.round(ratio * PCT_MULTIPLIER * PCT_SCALE) / PCT_SCALE;
+}
+function formatRawNumber(n: number | null | undefined): string | null {
+  if (n == null || !Number.isFinite(n)) return null;
+  if (Math.abs(n - Math.round(n)) < FLOATING_POINT_EPSILON) return Math.round(n).toLocaleString("en-US");
+  return n.toLocaleString("en-US", { maximumFractionDigits: 2, minimumFractionDigits: 2 });
+}
+
+/** XBRL rows include both quarterly and YTD figures for one filing: keep the rows whose duration fits the mode. */
+function filterFactsByPeriodMode(filtered: Record<string, unknown>[], resolvedMode: string): Record<string, unknown>[] {
+  if ((resolvedMode === "quarter" || resolvedMode === "annual" || resolvedMode === "ytd") && filtered.length) {
+    const durationDays = (f: Record<string, unknown>): number | null => {
+      const s = f.start as string | undefined;
+      const e = f.end as string | undefined;
+      if (!s || !e) return null;
+      try {
+        const d0 = new Date(s);
+        const d1 = new Date(e);
+        if (isNaN(d0.getTime()) || isNaN(d1.getTime())) return null;
+        return Math.round((d1.getTime() - d0.getTime()) / (1000 * 60 * 60 * 24));
+      } catch {
+        return null;
+      }
+    };
+    const tagged = filtered.map((f) => ({ f, d: durationDays(f) }));
+    let modeFiltered: Record<string, unknown>[];
+    if (resolvedMode === "quarter") {
+      modeFiltered = tagged.filter(({ d }) => d == null || (d >= 60 && d <= 110)).map(({ f }) => f);
+    } else if (resolvedMode === "ytd") {
+      modeFiltered = tagged.filter(({ f, d }) => {
+        if (d == null) return true;
+        const fp = String(f.fp ?? "").toUpperCase().trim();
+        if (fp === "Q1") return d >= 60 && d <= 110;
+        if (fp === "Q2") return d >= 150 && d <= 200;
+        if (fp === "Q3") return d >= 240 && d <= 290;
+        const form = String(f.form ?? "").toUpperCase().trim();
+        if (form === "10-K") return d >= 340 && d <= 400;
+        return d >= 60;
+      }).map(({ f }) => f);
+    } else {
+      modeFiltered = tagged.filter(({ d }) => d == null || (d >= 340 && d <= 400)).map(({ f }) => f);
+    }
+    if (modeFiltered.length) {
+      filtered = modeFiltered;
+    }
+  }
+  return filtered;
+}
+
+function segmentRevenueResult(
+  filtered: Record<string, unknown>[],
+  concept: string,
+  resolvedMode: string,
+  ticker: string,
+  factType: string,
+  filingType: string,
+): string {
+  const allSegments = filtered
+    .map((f) => {
+      const segmentLabel = normalizeSegmentLabel(f.segment);
+      if (!segmentLabel) return null;
+      const xbrlContext = buildXbrlFactContext(f, concept, resolvedMode);
+      return {
+        segmentLabel,
+        value: f.val ?? null,
+        fiscalYear: String(f.fy ?? ""),
+        fiscalPeriod: String(f.fp ?? ""),
+        filingDate: String(f.filed ?? ""),
+        accessionNumber: String(f.accn ?? ""),
+        xbrlContext,
+      };
+    })
+    .filter((v) => v != null);
+  return JSON.stringify({
+    ticker,
+    factType,
+    concept,
+    value: allSegments[0]?.value ?? null,
+    fiscalYear: allSegments[0]?.fiscalYear ?? null,
+    fiscalPeriod: allSegments[0]?.fiscalPeriod ?? null,
+    filingType,
+    filingDate: allSegments[0]?.filingDate ?? null,
+    accessionNumber: allSegments[0]?.accessionNumber ?? null,
+    xbrlContext: allSegments[0]?.xbrlContext ?? null,
+    extractionMethod: "XBRL",
+    source: "XBRL",
+    confidence: "HIGH",
+    allSegments,
+  });
+}
+
+type PickedFact = {
+  picked: Record<string, unknown> | null;
+  valueRatio: number | null;
+  valuePct: number | null;
+  denominator: number | null;
+  segmentLabel: string | null;
+};
+
+function pickFilingFact(filtered: Record<string, unknown>[], factType: string, region: string | null): PickedFact {
+  let picked: Record<string, unknown> | null = null;
+  let valueRatio: number | null = null;
+  let valuePct: number | null = null;
+  let denominator: number | null = null;
+  let segmentLabel: string | null = null;
+  if (factType === "geographic_revenue") {
+    picked = filtered.find((f) => {
+      const label = normalizeSegmentLabel(f.segment);
+      if (!label) return false;
+      if (regionMatches(label, region ?? "", false)) {
+        segmentLabel = label;
+        return true;
+      }
+      return false;
+    }) ?? null;
+    if (!picked && (region ?? "").toLowerCase() === "china") {
+      picked = filtered.find((f) => {
+        const label = normalizeSegmentLabel(f.segment);
+        if (!label) return false;
+        if (regionMatches(label, region ?? "", true)) {
+          segmentLabel = label;
+          return true;
+        }
+        return false;
+      }) ?? null;
+    }
+    if (picked) {
+      const accn = String(picked.accn ?? "");
+      // The total for the same period: a 10-Q also carries the prior year's total (2.5.9, MRVL).
+      const total = filtered.find((f) => String(f.accn ?? "") === accn && f.segment == null
+        && String(f.start ?? "") === String(picked!.start ?? "") && String(f.end ?? "") === String(picked!.end ?? "")) ?? null;
+      const totalVal = total ? Number(total.val ?? 0) : 0;
+      const partVal = picked.val != null ? Number(picked.val) : null;
+      if (partVal != null && totalVal > 0) {
+        denominator = totalVal;
+        valueRatio = Math.round((partVal / totalVal) * RATIO_SCALE) / RATIO_SCALE;
+        valuePct = ratioToPct(valueRatio);
+      }
+    }
+  } else {
+    picked = filtered.find((f) => f.segment == null) ?? filtered[0] ?? null;
+  }
+  return { picked, valueRatio, valuePct, denominator, segmentLabel };
+}
+
+/** Geographic revenue from the filing's own HTML tables, for filers that do not XBRL-tag it (GLW). */
+async function geographicHtmlFallback(
+  ticker: string,
+  factType: string,
+  region: string | null,
+  filingType: string,
+  pinnedAccession: string | null,
+): Promise<Record<string, unknown>> {
+  // A pinned read falls back to that filing's tables, never to the latest filing's (2.5.18).
+  const resolved = await resolveSecFiling(ticker, filingType, pinnedAccession);
+  if (!resolved.ok) {
+    // An accession miss reads as before here: the structured fact path is not one 2.13.0 fails closed.
+    const error = isAccessionNotFound(resolved.error) ? await legacyAccessionMissPayload(ticker, filingType) : resolved.error;
+    return {
+      ...error,
+      factType,
+      region,
+      value: null,
+      denominator: null,
+      valueRatio: null,
+      valuePct: null,
+      extractionMethod: "NONE",
+      source: error.code,
+      confidence: error.code,
+      filingType,
+      evidence: {},
+    };
+  }
+  const filing = resolved.filing;
+  const htmlText = await edgarGetHtml(filing.documentUrl, 5_000_000);
+  if (htmlText) {
+    const geo = extractGeoRevenueFromHtml(htmlText, region ?? "");
+    if (geo) {
+      // A quarterly report's table is a quarter or year-to-date, never a fiscal year: its own column
+      // header says which ("Three Months Ended August 1, 2026"), not the filing date (2.5.9, MRVL). An
+      // annual report's year is its period of report's fiscal year, not its filing date's (2.5.11).
+      const annual = /^(?:10-K|20-F|40-F)/i.test(String(filing.filingType ?? ""));
+      // The fiscal year the filing states for itself wins over the period-end rule (DG's year ending January 2026 is its FY2025) (2.5.13).
+      const focus = annual ? documentFiscalYearFocus(htmlText) : null;
+      // A column header with no year ("Three Months Ended" alone, the date in a row below) names no period, so
+      // the label is null rather than the header (2.26.5, F60).
+      const quarterColumn = geo.sourceColumns[0] ?? "";
+      const fiscalYear = !annual
+        ? (/\b\d{4}\b/.test(quarterColumn) ? quarterColumn : "")
+        : (filingFiscalYearLabel(focus, filing.reportDate ?? null) ?? "");
+      const warnings: Array<Record<string, unknown>> = geo.denominator == null && geo.usd != null
+        ? [{
+            code: "DENOMINATOR_NOT_FOUND",
+            message: "Could not compute geographic revenue percentage due to missing denominator.",
+            severity: "warning",
+          }]
+        : [];
+      const scaleAssumed = geo.unitScaleSource === "ASSUMED_MILLIONS";
+      if (scaleAssumed) warnings.push(UNIT_SCALE_ASSUMED_WARNING);
+      return {
+        ticker,
+        factType,
+        region,
+        period: fiscalYear || null,
+        rawValue: geo.rawValue ?? formatRawNumber(geo.usd ?? null),
+        rawDenominator: geo.rawDenominator ?? formatRawNumber(geo.denominator ?? null),
+        unit: "USD",
+        unitScale: geo.unitScale,
+        unitScaleSource: geo.unitScaleSource,
+        value: geo.usd ?? null,
+        denominator: geo.denominator ?? null,
+        valueRatio: geo.pct,
+        valuePct: geo.denominator != null ? ratioToPct(geo.pct) : null,
+        extractionMethod: "PARSED_TABLE",
+        source: "PARSED_TABLE",
+        // An assumed scale leaves the amounts unproven, not the share (2.5.21).
+        confidence: geo.denominator == null ? "LOW" : scaleAssumed ? "MEDIUM" : "HIGH",
+        filingType: filing.filingType,
+        filingDate: filing.filingDate,
+        accessionNumber: filing.accessionNumber,
+        documentUrl: filing.documentUrl,
+        indexUrl: null,
+        primaryDocumentUrl: filing.documentUrl,
+        evidence: {
+          sectionHeading: geo.sectionHeading || null,
+          tableTitle: null,
+          sourceTableId: 1,
+          sourceRows: geo.sourceRows,
+          sourceColumns: geo.sourceColumns.length > 0 ? geo.sourceColumns : [fiscalYear],
+          // The filing the table came from, so the standardised evidence row names its document (2.14.0).
+          documentUrl: filing.documentUrl,
+          filingType: filing.filingType,
+          accessionNumber: filing.accessionNumber,
+          filingDate: filing.filingDate,
+        },
+        calculation: geo.denominator != null
+          ? {
+              formula: "value / denominator * 100",
+              valueSource: "sourceRows[0]",
+              denominatorSource: "sourceRows[1]",
+              resultPct: ratioToPct(geo.pct),
+            }
+          : null,
+        warnings: [...warnings, ...filing.warnings],
+      };
+    }
+    const regionText = String(region ?? "");
+    const searchedTerms = geoRegionAliases(regionText);
+    const relevantGeoText = filingHasRelevantGeoText(htmlText, regionText);
+    const filingReadTruncated = htmlText.length >= SEC_DOCUMENT_READ_MAX_CHARS;
+    const scanCoverage = {
+      sourceType: "sec_primary_html",
+      documentUrl: filing.documentUrl,
+      charsScanned: htmlText.length,
+      maxCharsRequested: SEC_DOCUMENT_READ_MAX_CHARS,
+      filingReadTruncated,
+      relevantGeoTextFound: relevantGeoText,
+      searchedTerms,
+    };
+    if (relevantGeoText || filingReadTruncated) {
+      const extractionWarnings = [...filing.warnings];
+      if (relevantGeoText) {
+        extractionWarnings.push({ code: "TABLE_NOT_PARSED", message: "Relevant filing text exists, but no geographic revenue table was parsed.", severity: "warning" });
+      }
+      if (filingReadTruncated) {
+        extractionWarnings.push({ code: "FILING_READ_TRUNCATED", message: "Geographic revenue scan read only the bounded filing prefix; relevant tables may appear later in the filing.", severity: "warning" });
+      }
+      return {
+        ticker,
+        factType,
+        region,
+        value: null,
+        denominator: null,
+        valueRatio: null,
+        valuePct: null,
+        extractionMethod: "NONE",
+        source: "EXTRACTION_FAILED",
+        confidence: "EXTRACTION_FAILED",
+        status: "EXTRACTION_FAILED",
+        code: "EXTRACTION_FAILED",
+        filingType: filing.filingType,
+        filingDate: filing.filingDate,
+        accessionNumber: filing.accessionNumber,
+        documentUrl: filing.documentUrl,
+        primaryDocumentUrl: filing.documentUrl,
+        evidence: {
+          sourceType: "sec_filing",
+          filingType: filing.filingType,
+          filingDate: filing.filingDate,
+          accessionNumber: filing.accessionNumber,
+          documentUrl: filing.documentUrl,
+        },
+        scanCoverage,
+        searchedTerms,
+        warnings: extractionWarnings,
+      };
+    }
+    return {
+      ticker,
+      factType,
+      region,
+      value: null,
+      denominator: null,
+      valueRatio: null,
+      valuePct: null,
+      extractionMethod: "NONE",
+      source: "NOT_DISCLOSED",
+      confidence: "NOT_DISCLOSED",
+      status: "NOT_DISCLOSED",
+      filingType: filing.filingType,
+      filingDate: filing.filingDate,
+      accessionNumber: filing.accessionNumber,
+      documentUrl: filing.documentUrl,
+      primaryDocumentUrl: filing.documentUrl,
+      evidence: {
+        sourceType: "sec_filing",
+        filingType: filing.filingType,
+        filingDate: filing.filingDate,
+        accessionNumber: filing.accessionNumber,
+        documentUrl: filing.documentUrl,
+      },
+      scanCoverage,
+      searchedTerms,
+      notDisclosedBasis: "Resolved and scanned the primary SEC filing HTML; no matching geographic revenue disclosure text or parseable table was found for the requested region.",
+      warnings: [...filing.warnings],
+    };
+  }
+  return {
+    ticker,
+    factType,
+    region,
+    value: null,
+    denominator: null,
+    valueRatio: null,
+    valuePct: null,
+    extractionMethod: "NONE",
+    source: "EXTRACTION_FAILED",
+    confidence: "EXTRACTION_FAILED",
+    status: "EXTRACTION_FAILED",
+    code: "FILING_TEXT_NOT_AVAILABLE",
+    filingType: filing.filingType,
+    filingDate: filing.filingDate,
+    accessionNumber: filing.accessionNumber,
+    documentUrl: filing.documentUrl,
+    primaryDocumentUrl: filing.documentUrl,
+    evidence: {
+      sourceType: "sec_filing",
+      filingType: filing.filingType,
+      filingDate: filing.filingDate,
+      accessionNumber: filing.accessionNumber,
+      documentUrl: filing.documentUrl,
+    },
+    warnings: [
+      ...filing.warnings,
+      { code: "FILING_TEXT_NOT_AVAILABLE", message: "Resolved SEC filing, but primary HTML text could not be fetched for geographic revenue scan.", severity: "warning" },
+    ],
+  };
+}
+
+type XbrlFactInput = {
+  ticker: string;
+  factType: string;
+  region: string | null;
+  filingType: string;
+  cikPadded: string;
+  concept: string;
+  resolvedMode: string;
+  namedYearLabel: string | null;
+  picked: Record<string, unknown>;
+  segmentLabel: string | null;
+  denominator: number | null;
+  valueRatio: number | null;
+  valuePct: number | null;
+};
+
+/** The picked XBRL fact with its filing links and context metadata. */
+async function xbrlFactPayload(input: XbrlFactInput): Promise<Record<string, unknown>> {
+  const {
+    ticker, factType, region, filingType, cikPadded, concept, resolvedMode, namedYearLabel,
+    picked, segmentLabel, denominator, valueRatio, valuePct,
+  } = input;
+  const accessionNumber = String(picked.accn ?? "") || null;
+  let indexUrl: string | null = null;
+  let primaryDocumentUrl: string | null = null;
+  if (accessionNumber) {
+    const baseUrls = edgarBuildFilingUrls(parseInt(cikPadded, 10), accessionNumber, null);
+    indexUrl = baseUrls.edgarIndexUrl;
+    const { submissions } = await getSubmissionsForTicker(ticker);
+    const recent = (((submissions?.filings as Record<string, unknown>)?.recent) as Record<string, unknown[]> | undefined) ?? {};
+    const accessions = (recent.accessionNumber as string[]) ?? [];
+    const primaryDocs = (recent.primaryDocument as string[]) ?? [];
+    const idx = accessions.findIndex((a) => String(a) === accessionNumber);
+    const primaryDoc = idx >= 0 && idx < primaryDocs.length ? primaryDocs[idx] : null;
+    if (primaryDoc) {
+      primaryDocumentUrl = edgarBuildFilingUrls(parseInt(cikPadded, 10), accessionNumber, primaryDoc).edgarPrimaryDocumentUrl;
+    }
+  }
+  const documentUrl = primaryDocumentUrl ?? indexUrl;
+  const periodLabelRaw = String(picked.fy ?? "");
+  // A named year is labelled as the period it selected, not by the fy of the filing that carried it (2.5.16).
+  const yearLabel = namedYearLabel ?? (periodLabelRaw && !periodLabelRaw.startsWith("FY") ? `FY${periodLabelRaw}` : periodLabelRaw);
+  // 4.0.2 (F71): a discrete quarter (fp Q1-Q4, a 60-110 day duration) is labelled "FY<yyyy> Q<n>", not by its year alone.
+  const periodLabel = namedYearLabel == null && yearLabel ? yearLabel + discreteQuarterSuffix(picked.fp, picked.start, picked.end) : yearLabel;
+  const valueNum = picked.val != null ? Number(picked.val) : null;
+  const rawValue = formatRawNumber(valueNum);
+  const rawDenominator = formatRawNumber(denominator);
+
+  // ── XBRL context metadata ─────────────────────────────────────────────
+  let durationDaysVal: number | null = null;
+  if (picked.start && picked.end) {
+    try {
+      const d0 = new Date(String(picked.start));
+      const d1 = new Date(String(picked.end));
+      if (!isNaN(d0.getTime()) && !isNaN(d1.getTime())) {
+        durationDaysVal = Math.round((d1.getTime() - d0.getTime()) / (1000 * 60 * 60 * 24));
+      }
+    } catch { /* ignore */ }
+  }
+  const xbrlContext = {
+    concept,
+    taxonomy: "us-gaap",
+    unit: "USD",
+    periodStart: picked.start ?? null,
+    periodEnd: picked.end ?? null,
+    instant: picked.start ? null : (picked.end ?? null),
+    durationDays: durationDaysVal,
+    fiscalPeriod: String(picked.fp ?? ""),
+    fiscalYear: String(picked.fy ?? ""),
+    form: String(picked.form ?? ""),
+    frame: picked.frame ?? null,
+    accessionNumber: picked.accn ?? null,
+    filedAt: picked.filed ?? null,
+    periodMode: resolvedMode,
+    dimensions: {
+      ...(segmentLabel ? { segment: segmentLabel } : {}),
+      ...(picked.segment != null ? { rawSegment: picked.segment } : {}),
+    },
+  };
+
+  const resultWarnings: Record<string, unknown>[] = [];
+  if (resolvedMode === "quarter" && durationDaysVal != null && durationDaysVal > 110) {
+    resultWarnings.push({
+      code: "PERIOD_MODE_MISMATCH",
+      message: `Requested quarter but picked fact has ${durationDaysVal}-day duration. No quarterly fact available.`,
+      severity: "warning",
+    });
+  }
+
+  return {
+    ticker,
+    factType,
+    region,
+    period: periodLabel || null,
+    rawValue,
+    rawDenominator,
+    unit: "USD",
+    unitScale: "actual",
+    value: valueNum,
+    denominator: factType === "geographic_revenue" ? denominator : null,
+    valueRatio: factType === "geographic_revenue" ? valueRatio : null,
+    valuePct: factType === "geographic_revenue" ? valuePct : null,
+    extractionMethod: "XBRL",
+    source: "XBRL",
+    confidence: factType !== "geographic_revenue" || denominator != null ? "HIGH" : "LOW",
+    filingType,
+    filingDate: String(picked.filed ?? ""),
+    accessionNumber,
+    documentUrl,
+    indexUrl,
+    primaryDocumentUrl,
+    xbrlContext,
+    evidence: {
+      sectionHeading: segmentLabel,
+      tableTitle: null,
+      sourceTableId: null,
+      sourceRows: [
+        [segmentLabel ?? (region ?? "Region"), rawValue ?? ""],
+        ["Total revenue", rawDenominator ?? ""],
+      ],
+      sourceColumns: [periodLabel || String(picked.fp ?? "")],
+    },
+    calculation: factType === "geographic_revenue" && denominator != null
+      ? {
+          formula: "value / denominator * 100",
+          valueSource: "sourceRows[0]",
+          denominatorSource: "sourceRows[1]",
+          resultPct: valuePct,
+        }
+      : null,
+    warnings: resultWarnings,
+  };
+}
+
 async function getFilingDataUnchecked(
   ticker: string,
   factType: string,
@@ -434,16 +932,6 @@ async function getFilingDataUnchecked(
   periodMode = "auto",
   pinAccession: string | null = null,
 ): Promise<string> {
-  const FLOATING_POINT_EPSILON = 1e-9;
-  const RATIO_SCALE = 10000;
-  const PCT_SCALE = 100;
-  const PCT_MULTIPLIER = 100;
-  const ratioToPct = (ratio: number): number => Math.round(ratio * PCT_MULTIPLIER * PCT_SCALE) / PCT_SCALE;
-  const formatRawNumber = (n: number | null | undefined): string | null => {
-    if (n == null || !Number.isFinite(n)) return null;
-    if (Math.abs(n - Math.round(n)) < FLOATING_POINT_EPSILON) return Math.round(n).toLocaleString("en-US");
-    return n.toLocaleString("en-US", { maximumFractionDigits: 2, minimumFractionDigits: 2 });
-  };
   // Warnings raised while reading SEC facts, carried on every result (2.5.15).
   const readWarnings: Record<string, unknown>[] = [];
   const withGeoShape = (input: Record<string, unknown>, addDenominatorWarning = false): string => {
@@ -727,42 +1215,7 @@ async function getFilingDataUnchecked(
   if (resolvedMode === "auto") {
     resolvedMode = filingType.toUpperCase() === "10-Q" ? "quarter" : "annual";
   }
-  if ((resolvedMode === "quarter" || resolvedMode === "annual" || resolvedMode === "ytd") && filtered.length) {
-    const durationDays = (f: Record<string, unknown>): number | null => {
-      const s = f.start as string | undefined;
-      const e = f.end as string | undefined;
-      if (!s || !e) return null;
-      try {
-        const d0 = new Date(s);
-        const d1 = new Date(e);
-        if (isNaN(d0.getTime()) || isNaN(d1.getTime())) return null;
-        return Math.round((d1.getTime() - d0.getTime()) / (1000 * 60 * 60 * 24));
-      } catch {
-        return null;
-      }
-    };
-    const tagged = filtered.map((f) => ({ f, d: durationDays(f) }));
-    let modeFiltered: Record<string, unknown>[];
-    if (resolvedMode === "quarter") {
-      modeFiltered = tagged.filter(({ d }) => d == null || (d >= 60 && d <= 110)).map(({ f }) => f);
-    } else if (resolvedMode === "ytd") {
-      modeFiltered = tagged.filter(({ f, d }) => {
-        if (d == null) return true;
-        const fp = String(f.fp ?? "").toUpperCase().trim();
-        if (fp === "Q1") return d >= 60 && d <= 110;
-        if (fp === "Q2") return d >= 150 && d <= 200;
-        if (fp === "Q3") return d >= 240 && d <= 290;
-        const form = String(f.form ?? "").toUpperCase().trim();
-        if (form === "10-K") return d >= 340 && d <= 400;
-        return d >= 60;
-      }).map(({ f }) => f);
-    } else {
-      modeFiltered = tagged.filter(({ d }) => d == null || (d >= 340 && d <= 400)).map(({ f }) => f);
-    }
-    if (modeFiltered.length) {
-      filtered = modeFiltered;
-    }
-  }
+  filtered = filterFactsByPeriodMode(filtered, resolvedMode);
   // A named fiscal year is an annual period: the rows for the period the issuer calls that year (2.5.16).
   let namedYearLabel: string | null = null;
   if (namedPeriod.kind === "fiscalYear") {
@@ -794,293 +1247,16 @@ async function getFilingDataUnchecked(
     });
   }
 
-  if (factType === "segment_revenue") {
-    const allSegments = filtered
-      .map((f) => {
-        const segmentLabel = normalizeSegmentLabel(f.segment);
-        if (!segmentLabel) return null;
-        const xbrlContext = buildXbrlFactContext(f, concept, resolvedMode);
-        return {
-          segmentLabel,
-          value: f.val ?? null,
-          fiscalYear: String(f.fy ?? ""),
-          fiscalPeriod: String(f.fp ?? ""),
-          filingDate: String(f.filed ?? ""),
-          accessionNumber: String(f.accn ?? ""),
-          xbrlContext,
-        };
-      })
-      .filter((v) => v != null);
-    return JSON.stringify({
-      ticker,
-      factType,
-      concept,
-      value: allSegments[0]?.value ?? null,
-      fiscalYear: allSegments[0]?.fiscalYear ?? null,
-      fiscalPeriod: allSegments[0]?.fiscalPeriod ?? null,
-      filingType,
-      filingDate: allSegments[0]?.filingDate ?? null,
-      accessionNumber: allSegments[0]?.accessionNumber ?? null,
-      xbrlContext: allSegments[0]?.xbrlContext ?? null,
-      extractionMethod: "XBRL",
-      source: "XBRL",
-      confidence: "HIGH",
-      allSegments,
-    });
-  }
+  if (factType === "segment_revenue") return segmentRevenueResult(filtered, concept, resolvedMode, ticker, factType, filingType);
 
-  let picked: Record<string, unknown> | null = null;
-  let valueRatio: number | null = null;
-  let valuePct: number | null = null;
-  let denominator: number | null = null;
-  let segmentLabel: string | null = null;
-  if (factType === "geographic_revenue") {
-    picked = filtered.find((f) => {
-      const label = normalizeSegmentLabel(f.segment);
-      if (!label) return false;
-      if (regionMatches(label, region ?? "", false)) {
-        segmentLabel = label;
-        return true;
-      }
-      return false;
-    }) ?? null;
-    if (!picked && (region ?? "").toLowerCase() === "china") {
-      picked = filtered.find((f) => {
-        const label = normalizeSegmentLabel(f.segment);
-        if (!label) return false;
-        if (regionMatches(label, region ?? "", true)) {
-          segmentLabel = label;
-          return true;
-        }
-        return false;
-      }) ?? null;
-    }
-    if (picked) {
-      const accn = String(picked.accn ?? "");
-      // The total for the same period: a 10-Q also carries the prior year's total (2.5.9, MRVL).
-      const total = filtered.find((f) => String(f.accn ?? "") === accn && f.segment == null
-        && String(f.start ?? "") === String(picked!.start ?? "") && String(f.end ?? "") === String(picked!.end ?? "")) ?? null;
-      const totalVal = total ? Number(total.val ?? 0) : 0;
-      const partVal = picked.val != null ? Number(picked.val) : null;
-      if (partVal != null && totalVal > 0) {
-        denominator = totalVal;
-        valueRatio = Math.round((partVal / totalVal) * RATIO_SCALE) / RATIO_SCALE;
-        valuePct = ratioToPct(valueRatio);
-      }
-    }
-  } else {
-    picked = filtered.find((f) => f.segment == null) ?? filtered[0] ?? null;
-  }
+  const { picked, valueRatio, valuePct, denominator, segmentLabel } = pickFilingFact(filtered, factType, region);
 
   if (!picked) {
     // ── HTML fallback for geographic_revenue ────────────────────────────────
     // Some companies (e.g. GLW) do not XBRL-tag geographic-revenue segments.
     // Fall through to the same HTML-parsing path used by searchFilingText.
     if (factType === "geographic_revenue") {
-      // A pinned read falls back to that filing's tables, never to the latest filing's (2.5.18).
-      const resolved = await resolveSecFiling(ticker, filingType, pinnedAccession);
-      if (!resolved.ok) {
-        // An accession miss reads as before here: the structured fact path is not one 2.13.0 fails closed.
-        const error = isAccessionNotFound(resolved.error) ? await legacyAccessionMissPayload(ticker, filingType) : resolved.error;
-        return withGeoShape({
-          ...error,
-          factType,
-          region,
-          value: null,
-          denominator: null,
-          valueRatio: null,
-          valuePct: null,
-          extractionMethod: "NONE",
-          source: error.code,
-          confidence: error.code,
-          filingType,
-          evidence: {},
-        });
-      }
-      const filing = resolved.filing;
-      const htmlText = await edgarGetHtml(filing.documentUrl, 5_000_000);
-      if (htmlText) {
-        const geo = extractGeoRevenueFromHtml(htmlText, region ?? "");
-        if (geo) {
-          // A quarterly report's table is a quarter or year-to-date, never a fiscal year: its own column
-          // header says which ("Three Months Ended August 1, 2026"), not the filing date (2.5.9, MRVL). An
-          // annual report's year is its period of report's fiscal year, not its filing date's (2.5.11).
-          const annual = /^(?:10-K|20-F|40-F)/i.test(String(filing.filingType ?? ""));
-          // The fiscal year the filing states for itself wins over the period-end rule (DG's year ending January 2026 is its FY2025) (2.5.13).
-          const focus = annual ? documentFiscalYearFocus(htmlText) : null;
-          // A column header with no year ("Three Months Ended" alone, the date in a row below) names no period, so
-          // the label is null rather than the header (2.26.5, F60).
-          const quarterColumn = geo.sourceColumns[0] ?? "";
-          const fiscalYear = !annual
-            ? (/\b\d{4}\b/.test(quarterColumn) ? quarterColumn : "")
-            : (filingFiscalYearLabel(focus, filing.reportDate ?? null) ?? "");
-          const warnings: Array<Record<string, unknown>> = geo.denominator == null && geo.usd != null
-            ? [{
-                code: "DENOMINATOR_NOT_FOUND",
-                message: "Could not compute geographic revenue percentage due to missing denominator.",
-                severity: "warning",
-              }]
-            : [];
-          const scaleAssumed = geo.unitScaleSource === "ASSUMED_MILLIONS";
-          if (scaleAssumed) warnings.push(UNIT_SCALE_ASSUMED_WARNING);
-          return withGeoShape({
-            ticker,
-            factType,
-            region,
-            period: fiscalYear || null,
-            rawValue: geo.rawValue ?? formatRawNumber(geo.usd ?? null),
-            rawDenominator: geo.rawDenominator ?? formatRawNumber(geo.denominator ?? null),
-            unit: "USD",
-            unitScale: geo.unitScale,
-            unitScaleSource: geo.unitScaleSource,
-            value: geo.usd ?? null,
-            denominator: geo.denominator ?? null,
-            valueRatio: geo.pct,
-            valuePct: geo.denominator != null ? ratioToPct(geo.pct) : null,
-            extractionMethod: "PARSED_TABLE",
-            source: "PARSED_TABLE",
-            // An assumed scale leaves the amounts unproven, not the share (2.5.21).
-            confidence: geo.denominator == null ? "LOW" : scaleAssumed ? "MEDIUM" : "HIGH",
-            filingType: filing.filingType,
-            filingDate: filing.filingDate,
-            accessionNumber: filing.accessionNumber,
-            documentUrl: filing.documentUrl,
-            indexUrl: null,
-            primaryDocumentUrl: filing.documentUrl,
-            evidence: {
-              sectionHeading: geo.sectionHeading || null,
-              tableTitle: null,
-              sourceTableId: 1,
-              sourceRows: geo.sourceRows,
-              sourceColumns: geo.sourceColumns.length > 0 ? geo.sourceColumns : [fiscalYear],
-              // The filing the table came from, so the standardised evidence row names its document (2.14.0).
-              documentUrl: filing.documentUrl,
-              filingType: filing.filingType,
-              accessionNumber: filing.accessionNumber,
-              filingDate: filing.filingDate,
-            },
-            calculation: geo.denominator != null
-              ? {
-                  formula: "value / denominator * 100",
-                  valueSource: "sourceRows[0]",
-                  denominatorSource: "sourceRows[1]",
-                  resultPct: ratioToPct(geo.pct),
-                }
-              : null,
-            warnings: [...warnings, ...filing.warnings],
-          });
-        }
-        const regionText = String(region ?? "");
-        const searchedTerms = geoRegionAliases(regionText);
-        const relevantGeoText = filingHasRelevantGeoText(htmlText, regionText);
-        const filingReadTruncated = htmlText.length >= SEC_DOCUMENT_READ_MAX_CHARS;
-        const scanCoverage = {
-          sourceType: "sec_primary_html",
-          documentUrl: filing.documentUrl,
-          charsScanned: htmlText.length,
-          maxCharsRequested: SEC_DOCUMENT_READ_MAX_CHARS,
-          filingReadTruncated,
-          relevantGeoTextFound: relevantGeoText,
-          searchedTerms,
-        };
-        if (relevantGeoText || filingReadTruncated) {
-          const extractionWarnings = [...filing.warnings];
-          if (relevantGeoText) {
-            extractionWarnings.push({ code: "TABLE_NOT_PARSED", message: "Relevant filing text exists, but no geographic revenue table was parsed.", severity: "warning" });
-          }
-          if (filingReadTruncated) {
-            extractionWarnings.push({ code: "FILING_READ_TRUNCATED", message: "Geographic revenue scan read only the bounded filing prefix; relevant tables may appear later in the filing.", severity: "warning" });
-          }
-          return withGeoShape({
-            ticker,
-            factType,
-            region,
-            value: null,
-            denominator: null,
-            valueRatio: null,
-            valuePct: null,
-            extractionMethod: "NONE",
-            source: "EXTRACTION_FAILED",
-            confidence: "EXTRACTION_FAILED",
-            status: "EXTRACTION_FAILED",
-            code: "EXTRACTION_FAILED",
-            filingType: filing.filingType,
-            filingDate: filing.filingDate,
-            accessionNumber: filing.accessionNumber,
-            documentUrl: filing.documentUrl,
-            primaryDocumentUrl: filing.documentUrl,
-            evidence: {
-              sourceType: "sec_filing",
-              filingType: filing.filingType,
-              filingDate: filing.filingDate,
-              accessionNumber: filing.accessionNumber,
-              documentUrl: filing.documentUrl,
-            },
-            scanCoverage,
-            searchedTerms,
-            warnings: extractionWarnings,
-          });
-        }
-        return withGeoShape({
-          ticker,
-          factType,
-          region,
-          value: null,
-          denominator: null,
-          valueRatio: null,
-          valuePct: null,
-          extractionMethod: "NONE",
-          source: "NOT_DISCLOSED",
-          confidence: "NOT_DISCLOSED",
-          status: "NOT_DISCLOSED",
-          filingType: filing.filingType,
-          filingDate: filing.filingDate,
-          accessionNumber: filing.accessionNumber,
-          documentUrl: filing.documentUrl,
-          primaryDocumentUrl: filing.documentUrl,
-          evidence: {
-            sourceType: "sec_filing",
-            filingType: filing.filingType,
-            filingDate: filing.filingDate,
-            accessionNumber: filing.accessionNumber,
-            documentUrl: filing.documentUrl,
-          },
-          scanCoverage,
-          searchedTerms,
-          notDisclosedBasis: "Resolved and scanned the primary SEC filing HTML; no matching geographic revenue disclosure text or parseable table was found for the requested region.",
-          warnings: [...filing.warnings],
-        });
-      }
-      return withGeoShape({
-        ticker,
-        factType,
-        region,
-        value: null,
-        denominator: null,
-        valueRatio: null,
-        valuePct: null,
-        extractionMethod: "NONE",
-        source: "EXTRACTION_FAILED",
-        confidence: "EXTRACTION_FAILED",
-        status: "EXTRACTION_FAILED",
-        code: "FILING_TEXT_NOT_AVAILABLE",
-        filingType: filing.filingType,
-        filingDate: filing.filingDate,
-        accessionNumber: filing.accessionNumber,
-        documentUrl: filing.documentUrl,
-        primaryDocumentUrl: filing.documentUrl,
-        evidence: {
-          sourceType: "sec_filing",
-          filingType: filing.filingType,
-          filingDate: filing.filingDate,
-          accessionNumber: filing.accessionNumber,
-          documentUrl: filing.documentUrl,
-        },
-        warnings: [
-          ...filing.warnings,
-          { code: "FILING_TEXT_NOT_AVAILABLE", message: "Resolved SEC filing, but primary HTML text could not be fetched for geographic revenue scan.", severity: "warning" },
-        ],
-      });
+      return withGeoShape(await geographicHtmlFallback(ticker, factType, region, filingType, pinnedAccession));
     }
     return withGeoShape({
       ticker,
@@ -1098,116 +1274,10 @@ async function getFilingDataUnchecked(
     });
   }
 
-  const accessionNumber = String(picked.accn ?? "") || null;
-  let indexUrl: string | null = null;
-  let primaryDocumentUrl: string | null = null;
-  if (accessionNumber) {
-    const baseUrls = edgarBuildFilingUrls(parseInt(cikPadded, 10), accessionNumber, null);
-    indexUrl = baseUrls.edgarIndexUrl;
-    const { submissions } = await getSubmissionsForTicker(ticker);
-    const recent = (((submissions?.filings as Record<string, unknown>)?.recent) as Record<string, unknown[]> | undefined) ?? {};
-    const accessions = (recent.accessionNumber as string[]) ?? [];
-    const primaryDocs = (recent.primaryDocument as string[]) ?? [];
-    const idx = accessions.findIndex((a) => String(a) === accessionNumber);
-    const primaryDoc = idx >= 0 && idx < primaryDocs.length ? primaryDocs[idx] : null;
-    if (primaryDoc) {
-      primaryDocumentUrl = edgarBuildFilingUrls(parseInt(cikPadded, 10), accessionNumber, primaryDoc).edgarPrimaryDocumentUrl;
-    }
-  }
-  const documentUrl = primaryDocumentUrl ?? indexUrl;
-  const periodLabelRaw = String(picked.fy ?? "");
-  // A named year is labelled as the period it selected, not by the fy of the filing that carried it (2.5.16).
-  const yearLabel = namedYearLabel ?? (periodLabelRaw && !periodLabelRaw.startsWith("FY") ? `FY${periodLabelRaw}` : periodLabelRaw);
-  // 4.0.2 (F71): a discrete quarter (fp Q1-Q4, a 60-110 day duration) is labelled "FY<yyyy> Q<n>", not by its year alone.
-  const periodLabel = namedYearLabel == null && yearLabel ? yearLabel + discreteQuarterSuffix(picked.fp, picked.start, picked.end) : yearLabel;
-  const valueNum = picked.val != null ? Number(picked.val) : null;
-  const rawValue = formatRawNumber(valueNum);
-  const rawDenominator = formatRawNumber(denominator);
-
-  // ── XBRL context metadata ─────────────────────────────────────────────
-  let durationDaysVal: number | null = null;
-  if (picked.start && picked.end) {
-    try {
-      const d0 = new Date(String(picked.start));
-      const d1 = new Date(String(picked.end));
-      if (!isNaN(d0.getTime()) && !isNaN(d1.getTime())) {
-        durationDaysVal = Math.round((d1.getTime() - d0.getTime()) / (1000 * 60 * 60 * 24));
-      }
-    } catch { /* ignore */ }
-  }
-  const xbrlContext = {
-    concept,
-    taxonomy: "us-gaap",
-    unit: "USD",
-    periodStart: picked.start ?? null,
-    periodEnd: picked.end ?? null,
-    instant: picked.start ? null : (picked.end ?? null),
-    durationDays: durationDaysVal,
-    fiscalPeriod: String(picked.fp ?? ""),
-    fiscalYear: String(picked.fy ?? ""),
-    form: String(picked.form ?? ""),
-    frame: picked.frame ?? null,
-    accessionNumber: picked.accn ?? null,
-    filedAt: picked.filed ?? null,
-    periodMode: resolvedMode,
-    dimensions: {
-      ...(segmentLabel ? { segment: segmentLabel } : {}),
-      ...(picked.segment != null ? { rawSegment: picked.segment } : {}),
-    },
-  };
-
-  const resultWarnings: Record<string, unknown>[] = [];
-  if (resolvedMode === "quarter" && durationDaysVal != null && durationDaysVal > 110) {
-    resultWarnings.push({
-      code: "PERIOD_MODE_MISMATCH",
-      message: `Requested quarter but picked fact has ${durationDaysVal}-day duration. No quarterly fact available.`,
-      severity: "warning",
-    });
-  }
-
-  return withGeoShape({
-    ticker,
-    factType,
-    region,
-    period: periodLabel || null,
-    rawValue,
-    rawDenominator,
-    unit: "USD",
-    unitScale: "actual",
-    value: valueNum,
-    denominator: factType === "geographic_revenue" ? denominator : null,
-    valueRatio: factType === "geographic_revenue" ? valueRatio : null,
-    valuePct: factType === "geographic_revenue" ? valuePct : null,
-    extractionMethod: "XBRL",
-    source: "XBRL",
-    confidence: factType !== "geographic_revenue" || denominator != null ? "HIGH" : "LOW",
-    filingType,
-    filingDate: String(picked.filed ?? ""),
-    accessionNumber,
-    documentUrl,
-    indexUrl,
-    primaryDocumentUrl,
-    xbrlContext,
-    evidence: {
-      sectionHeading: segmentLabel,
-      tableTitle: null,
-      sourceTableId: null,
-      sourceRows: [
-        [segmentLabel ?? (region ?? "Region"), rawValue ?? ""],
-        ["Total revenue", rawDenominator ?? ""],
-      ],
-      sourceColumns: [periodLabel || String(picked.fp ?? "")],
-    },
-    calculation: factType === "geographic_revenue" && denominator != null
-      ? {
-          formula: "value / denominator * 100",
-          valueSource: "sourceRows[0]",
-          denominatorSource: "sourceRows[1]",
-          resultPct: valuePct,
-        }
-      : null,
-    warnings: resultWarnings,
-  }, factType === "geographic_revenue" && denominator == null);
+  return withGeoShape(await xbrlFactPayload({
+    ticker, factType, region, filingType, cikPadded, concept, resolvedMode, namedYearLabel,
+    picked, segmentLabel, denominator, valueRatio, valuePct,
+  }), factType === "geographic_revenue" && denominator == null);
 }
 
 export interface FilingSearchOptions {

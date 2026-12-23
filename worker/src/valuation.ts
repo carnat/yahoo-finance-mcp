@@ -226,16 +226,21 @@ function num(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-/** Price, diluted shares, disclosed balances and multiples for one ticker. */
-export function valuationSnapshot(input: SnapshotInput): Record<string, unknown> {
-  const { market, bridge, capital } = input;
-  const warnings: Record<string, unknown>[] = [...input.secWarnings];
-  const quote = input.suppliedPrice ?? market.price;
-  if (quote == null) {
-    return { ticker: input.ticker, status: "PRICE_UNAVAILABLE", code: "PRICE_UNAVAILABLE", message: "No price was supplied and Yahoo returned none.", warnings };
-  }
-  const major = majorPrice(quote, market.currency);
-  const comparable = comparableCurrency(market);
+type ShareCounts = {
+  bridgeCore: Record<string, unknown> | null;
+  secBasic: number | null;
+  quoted: { shares: number | null; basis: string | null };
+  ratio: number | null;
+  secUsable: boolean;
+  perQuoted: (shares: number | null) => number | null;
+  basic: number | null;
+  diluted: number | null;
+  shareBasis: string | null;
+  valueShares: number | null;
+};
+
+/** The share counts the price applies to: SEC's (per quoted share after any ADR ratio) when usable, else Yahoo's. */
+function snapshotShareCounts(market: MarketInputs, bridge: Record<string, unknown> | null, warnings: Record<string, unknown>[]): ShareCounts {
   const bridgeCore = (bridge?.bridge ?? null) as Record<string, unknown> | null;
   const bridgeBasic = (bridge?.basicShares ?? null) as Record<string, unknown> | null;
   const secBasic = num(bridgeBasic?.shares);
@@ -262,14 +267,23 @@ export function valuationSnapshot(input: SnapshotInput): Record<string, unknown>
   const diluted = secUsable ? perQuoted(num(bridgeCore?.dilutedSharesAtPrice)) : null;
   const shareBasis = secUsable ? "sec_cover_page" : (quoted.shares != null ? quoted.basis : null);
   const valueShares = diluted ?? basic;
+  return { bridgeCore, secBasic, quoted, ratio, secUsable, perQuoted, basic, diluted, shareBasis, valueShares };
+}
 
+/** Whether the filing's period-end balances are used: they must be read, in the quote's currency and not stale. */
+function snapshotUsesSecBalances(
+  market: MarketInputs,
+  capital: Record<string, unknown> | null,
+  majorCurrency: string | null,
+  warnings: Record<string, unknown>[],
+): { balances: Record<string, unknown> | null; secBalances: boolean; secPeriodEnd: string | null } {
   // Balances: the filing's period-end values when read, else Yahoo's totals.
   const balances = (capital?.balances ?? null) as Record<string, unknown> | null;
   let secBalances = balances != null && num(balances.totalDebt) != null && num(balances.cashAndEquivalents) != null;
   const secCurrency = balances && typeof balances.currency === "string" ? balances.currency : null;
-  if (secBalances && secCurrency && major.currency && secCurrency !== major.currency) {
+  if (secBalances && secCurrency && majorCurrency && secCurrency !== majorCurrency) {
     secBalances = false;
-    warnings.push({ code: "SEC_BALANCES_CURRENCY", message: `The filing's balances are in ${secCurrency}; the quote is in ${major.currency}. They are not used.`, severity: "info" });
+    warnings.push({ code: "SEC_BALANCES_CURRENCY", message: `The filing's balances are in ${secCurrency}; the quote is in ${majorCurrency}. They are not used.`, severity: "info" });
   }
   // A filing older than Yahoo's latest quarter (20-F filers such as TSEM and
   // NBIS tag only annual reports) gives way to Yahoo's newer balances.
@@ -283,25 +297,19 @@ export function valuationSnapshot(input: SnapshotInput): Record<string, unknown>
       warnings.push({ code: "SEC_BALANCES_STALE", message: `The filing's balances are from ${secPeriodEnd}, older than Yahoo's latest quarter ${market.mostRecentQuarter}, and Yahoo has no newer cash and debt; enterprise value uses the older balances.`, severity: "warning", secPeriodEnd, yahooMostRecentQuarter: market.mostRecentQuarter });
     }
   }
-  // Share claims the filing states but the bridge leaves out of its count (2.5.9).
-  const openClaims = ((Array.isArray(bridge?.unquantifiedShareClaims) ? bridge!.unquantifiedShareClaims : []) as Record<string, unknown>[])
-    .filter((c) => c.status === "UNQUANTIFIED" || c.status === "REPORTED_NOT_MODELED");
-  if (secUsable && openClaims.length > 0) {
-    warnings.push({ code: "UNQUANTIFIED_SHARE_CLAIMS", message: `The diluted share count leaves out ${openClaims.length} share claim(s) the filing states (${openClaims.map((c) => c.kind).join(", ")}); see extract_dilution_bridge unquantifiedShareClaims.`, severity: "warning" });
-  }
-  // The capital structure's own warnings (rounded note figures, restated cash,
-  // no borrowings) explain the balances used, so they travel with them.
-  if (secBalances) {
-    for (const w of ((capital?.warnings ?? []) as Record<string, unknown>[])) warnings.push({ ...w, source: "extract_capital_structure" });
-  }
-  const cash = secBalances ? num(balances!.cashAndEquivalents)! : market.totalCash;
-  const shortTerm = secBalances ? (num(balances!.shortTermInvestments) ?? 0) : 0;
-  const debt = secBalances ? num(balances!.totalDebt)! : market.totalDebt;
-  const balanceBasis = secBalances ? "sec_filing_period_end" : (market.totalDebt != null ? "yahoo_financial_data" : null);
-  if (!secBalances) {
-    warnings.push({ code: "YAHOO_BALANCES", message: "Cash and debt are Yahoo's totals (debt can include leases), not the filing's period-end balances.", severity: "info" });
-  }
+  return { balances, secBalances, secPeriodEnd };
+}
 
+/** Flags, never overrides, a filing's cash plus investments that disagrees with Yahoo's total in a telling way. */
+function snapshotCashCrossChecks(
+  market: MarketInputs,
+  comparable: boolean,
+  secBalances: boolean,
+  secPeriodEnd: string | null,
+  cash: number | null,
+  shortTerm: number,
+  warnings: Record<string, unknown>[],
+): void {
   // Yahoo's total cash includes short-term investments. When the filing's cash
   // alone matches it but cash plus investments runs well above it, the
   // investments are probably part of cash already (ASTS, 2.4.2). Flagged, not overridden.
@@ -331,7 +339,16 @@ export function valuationSnapshot(input: SnapshotInput): Record<string, unknown>
       yahooTotalCash: yahooCash,
     });
   }
+}
 
+/** Convertible principal counted as shares (taken out of debt) and preferred liquidation preference added to enterprise value. */
+function snapshotSeniorClaimAdjustments(
+  bridge: Record<string, unknown> | null,
+  diluted: number | null,
+  secUsable: boolean,
+  debt: number | null,
+  warnings: Record<string, unknown>[],
+): { convertibleAdjustment: number; preferredAdjustment: number } {
   // Convertibles counted as shares leave the debt, so they are not counted twice. Only when the bridge's diluted count
   // is the share count used: with Yahoo's or the basic count the conversion shares are not in equity, so the
   // principal stays in debt (Q3i, BR-VAL-046/074/082, 3.2.1).
@@ -351,6 +368,43 @@ export function valuationSnapshot(input: SnapshotInput): Record<string, unknown>
     if (liq != null) preferredAdjustment += liq;
     else warnings.push({ code: "PREFERRED_NOT_IN_ENTERPRISE_VALUE", message: `Convertible preferred (${inst.preferredSharesOutstanding} shares) is not counted as shares at this price and no liquidation preference is tagged, so enterprise value leaves it out.`, severity: "warning" });
   }
+  return { convertibleAdjustment, preferredAdjustment };
+}
+
+/** Price, diluted shares, disclosed balances and multiples for one ticker. */
+export function valuationSnapshot(input: SnapshotInput): Record<string, unknown> {
+  const { market, bridge, capital } = input;
+  const warnings: Record<string, unknown>[] = [...input.secWarnings];
+  const quote = input.suppliedPrice ?? market.price;
+  if (quote == null) {
+    return { ticker: input.ticker, status: "PRICE_UNAVAILABLE", code: "PRICE_UNAVAILABLE", message: "No price was supplied and Yahoo returned none.", warnings };
+  }
+  const major = majorPrice(quote, market.currency);
+  const comparable = comparableCurrency(market);
+  const { bridgeCore, secBasic, quoted, ratio, secUsable, perQuoted, basic, diluted, shareBasis, valueShares } = snapshotShareCounts(market, bridge, warnings);
+
+  const { balances, secBalances, secPeriodEnd } = snapshotUsesSecBalances(market, capital, major.currency, warnings);
+  // Share claims the filing states but the bridge leaves out of its count (2.5.9).
+  const openClaims = ((Array.isArray(bridge?.unquantifiedShareClaims) ? bridge!.unquantifiedShareClaims : []) as Record<string, unknown>[])
+    .filter((c) => c.status === "UNQUANTIFIED" || c.status === "REPORTED_NOT_MODELED");
+  if (secUsable && openClaims.length > 0) {
+    warnings.push({ code: "UNQUANTIFIED_SHARE_CLAIMS", message: `The diluted share count leaves out ${openClaims.length} share claim(s) the filing states (${openClaims.map((c) => c.kind).join(", ")}); see extract_dilution_bridge unquantifiedShareClaims.`, severity: "warning" });
+  }
+  // The capital structure's own warnings (rounded note figures, restated cash,
+  // no borrowings) explain the balances used, so they travel with them.
+  if (secBalances) {
+    for (const w of ((capital?.warnings ?? []) as Record<string, unknown>[])) warnings.push({ ...w, source: "extract_capital_structure" });
+  }
+  const cash = secBalances ? num(balances!.cashAndEquivalents)! : market.totalCash;
+  const shortTerm = secBalances ? (num(balances!.shortTermInvestments) ?? 0) : 0;
+  const debt = secBalances ? num(balances!.totalDebt)! : market.totalDebt;
+  const balanceBasis = secBalances ? "sec_filing_period_end" : (market.totalDebt != null ? "yahoo_financial_data" : null);
+  if (!secBalances) {
+    warnings.push({ code: "YAHOO_BALANCES", message: "Cash and debt are Yahoo's totals (debt can include leases), not the filing's period-end balances.", severity: "info" });
+  }
+
+  snapshotCashCrossChecks(market, comparable, secBalances, secPeriodEnd, cash, shortTerm, warnings);
+  const { convertibleAdjustment, preferredAdjustment } = snapshotSeniorClaimAdjustments(bridge, diluted, secUsable, debt, warnings);
 
   const equityValue = valueShares != null ? major.price * valueShares : null;
   // Yahoo's balances are in the financial currency; never add them to equity in another.
