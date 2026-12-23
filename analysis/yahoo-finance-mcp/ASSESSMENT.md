@@ -1,190 +1,200 @@
 # Modernization Assessment — yahoo-finance-mcp
 
-Assessed 2026-10-14 at `f122d0e` (release 2.5.33), full git history (794 commits, 2025-04-06 → 2026-10-08). The scope, constraints and off-limits list are in `PREFLIGHT.md`. The owner confirmed them.
+Assessed 2026-12-23 at `f3b5a62` (release 4.1.0, after the PR 373 refactor and the PR 372 sign-in merge), with code-modernization plugin 1.2.0. This replaces the first assessment of 2026-10-14 (`f122d0e`, release 2.5.33; see this file's git history). The scope, constraints and off-limits list in `PREFLIGHT.md` still apply. A fresh business-rule extraction was skipped by the owner's choice, since behaviour has not changed in a way that needs it.
 
 ## Executive Summary
 
-yahoo-finance-mcp is a public MCP server with 97 tools for market and SEC data. It is implemented **twice with strict output parity**: a Python server (`server.py` + `yfmcp/`) and a TypeScript Cloudflare Worker (`worker/src/`). That is about **59 KSLOC of production code** plus 32 KSLOC of tests. It is healthy where it counts: CI is 3–4 min and fully reproducible locally (65/65 green), the tool contract matches exactly across both runtimes, there are no orphan imports, and there are no hardcoded secrets. The risk is concentrated in two places. First, **two god files**, `server.py` (12.5k lines) and `worker/src/yahoo-finance.ts` (17.8k lines), hold all 46 of the functions with CCN ≥ 50, and a module extraction has stalled halfway. Second, the **public Worker is an unauthenticated open fetcher**: there is SSRF through user-supplied URLs, and `/mcp` spends paid API-key quota with no auth or rate limit. **Recommendation: Refactor in place, same stack.** Fix the two High security findings first. Then finish the domain-by-domain extraction into matching 1:1 Python/TS module pairs, each guarded by an execute-both parity harness.
+yahoo-finance-mcp is an MCP server with 97 tools in 12 groups for market and SEC data, still implemented twice with strict output parity: a Python stdio server (`server.py` + `yfmcp/`) and a TypeScript Cloudflare Worker (`worker/src/`). It is about **64 KSLOC of production code** (Python 32.6k, TS 31.5k), up 8% from October, mostly because the two god files were split into matching domain modules. **The structural debt the October assessment led with is gone**: `server.py` is 460 lines and `yahoo-finance.ts` 348, no function in either runtime has CCN ≥ 100, news and events have their own modules, a behaviour parity harness exists, and both October High security findings are closed. What remains is second-order: oversized domain modules (`sec.*`, `capital_structure.*`, over 3k lines each), swallowed errors with no logging in Python, one parity break in the Python SEC section and table tools, and a few Medium security items around the new sign-in (the token is still accepted in the URL path, the OAuth endpoints have no rate limit, and preview URLs run with production secrets). **Recommendation: keep refactoring in place on the same stack.** No platform move is due; Python 3.11 loses security support on 31 Oct 2027, so a Python uplift belongs in 2027.
+
+## What changed since the October assessment
+
+| Area | October 2026 (2.5.33) | Now (4.1.0) |
+|---|---|---|
+| God files | `server.py` 12.5k lines, `yahoo-finance.ts` 17.8k | 460 and 348 lines (entry wiring and a re-export file) |
+| Function complexity | 46 functions CCN ≥ 50, top CCN 179 (lizard) | 44 functions CCN ≥ 50 (22 per runtime), top CCN 99 (Python) / 91 (TS), none ≥ 100 |
+| Tool dispatch | 104-case `_dispatchTool` switch | `TOOL_HANDLERS` map of 97 entries |
+| News/events | no module in either runtime | `yfmcp/tools/news.py` + `yfmcp/news/`, `worker/src/news.ts` + `worker/src/news/` |
+| Cross-runtime coupling | Python read `worker/src/*.json` at run time; lazy `import server` cycle | shared JSON in `yfmcp/data/`, imported by the Worker at build time; no module imports `server` |
+| Parity tests | mostly source-text regexes | behaviour harness `scripts/test_parity_harness.py` with 50 case files; 26 test files still read source text |
+| Security | 2 High (open fetch proxy, no auth on `/mcp`), 13 Medium/Low | 10 of 15 October items fixed, 3 partly, 2 open; the new sign-in adds 4 Medium items |
+| Dependencies | 38 known vulnerabilities in 9 Python packages; CI ignored the lockfile | lockfile upgraded, hashed installs, `pip-audit` and `npm audit` gate CI |
+| MCP SDK use | private internals, `mcp[cli]>=1.6,<3` | public `MCPServer` subclass, `mcp[cli]>=2.2,<3` |
+| Auth | none | owner token, personal keys (KV + Durable Object limits) and Cloudflare Access sign-in; the last two are dormant until bindings are added |
 
 ## System Inventory
 
-Tool: `scc` 3.7.0 (repo root; excludes `node_modules`, `__pycache__`, `analysis`). Complexity hotspots come from `lizard` 1.17.
+Tool: own counters, because `scc`, `cloc` and `lizard` are not installed here (installing `lizard`, which the repo lists, waits on the owner's yes). Code lines are physical lines minus blanks and full-line comments. Complexity is McCabe cyclomatic complexity from an AST walk (Python `ast`, TypeScript compiler API), close to but not identical with lizard, so October's lizard figures compare only roughly. Excludes `node_modules`, `__pycache__`, `analysis/`.
 
 **Whole repository**
 
-| Language | Files | Lines | Blanks | Comments | Code | Complexity |
-|---|---:|---:|---:|---:|---:|---:|
-| Python | 117 | 64,667 | 4,529 | 2,760 | 57,378 | 8,775 |
-| TypeScript | 28 | 32,628 | 1,770 | 1,909 | 28,949 | 9,354 |
-| JSON | 14 | 764 | 0 | 0 | 764 | 0 |
-| Markdown | 13 | 3,545 | 303 | 0 | 3,242 | 0 |
-| YAML | 5 | 645 | 122 | 11 | 512 | 0 |
-| TOML / JS / other | 5 | 141 | 18 | 13 | 110 | 13 |
-| **Total** | **182** | **102,390** | **6,742** | **4,693** | **90,955** | **18,142** |
+| Language | Files | Lines | Blanks | Code (approx.) |
+|---|---:|---:|---:|---:|
+| Python | 219 | 100,621 | 13,248 | 82,827 |
+| TypeScript | 66 | 37,209 | 2,354 | 31,479 |
+| JavaScript | 5 | 28,521 | 75 | 28,286 |
+| Markdown | 15 | 5,760 | 524 | 5,236 |
+| JSON | 29 | 3,437 | 28 | 3,409 |
+| YAML / TOML | 9 | 993 | 187 | 806 |
+| **Total** | **343** | **176,541** | **16,416** | **152,043** |
 
-**Production code only** (excludes `scripts/` tests, `docs/` and `fixtures/`): Python 41 files / 30,183 SLOC; TypeScript 28 files / 28,949 SLOC. **59.1 KSLOC.**
+28,322 of the JavaScript lines are one stray committed bundle, `worker/.edge-cache-test-plaiee43/index.js` (Debt #3). Without it the repository is about 124 KSLOC.
 
-**Highest-complexity files (scc)**
+**Production code only** (excludes `scripts/` tests, `docs/`, `fixtures/`, `worker/scripts/`, test shims): Python 65 files / 32,611 SLOC; TypeScript 66 files / 31,479 SLOC. **64.1 KSLOC.**
 
-| File | Code | Complexity |
-|---|---:|---:|
-| `worker/src/yahoo-finance.ts` | 16,124 | 5,211 |
-| `server.py` | 11,875 | 1,629 |
-| `worker/src/capital-structure.ts` | 2,704 | 1,067 |
-| `yfmcp/capital_structure.py` | 3,114 | 1,010 |
-| `yfmcp/tools/earnings.py` | 1,734 | 581 |
-| `worker/src/tools.ts` | 2,525 | 479 |
-| `worker/src/evidence.ts` | 989 | 392 |
+**Largest production files**
 
-**Highest-complexity functions (lizard; production code, 2,648 functions, mean CCN 7.2)**
+| File | Code lines |
+|---|---:|
+| `yfmcp/tools/sec.py` | 3,109 |
+| `worker/src/sec.ts` | 3,025 |
+| `yfmcp/capital_structure.py` | 2,923 |
+| `yfmcp/tools/pricing.py` | 2,653 |
+| `worker/src/capital-structure.ts` | 2,639 |
+| `worker/src/pricing.ts` | 2,576 |
+| `worker/src/earnings.ts` | 2,292 |
+| `yfmcp/tools/earnings.py` | 2,228 |
 
-| CCN | NLOC | Function | File |
+**Highest-complexity functions** (Python 1,376 functions, mean CCN 8.8; TS 2,803 functions, mean 4.7)
+
+| CCN | Lines | Function | File |
 |---:|---:|---|---|
-| 179 | 522 | `_get_filing_data_unchecked` | `server.py` |
-| 159 | 139 | `extractGeographicRevenue` | `worker/src/yahoo-finance.ts` |
-| 152 | 252 | `dilution_bridge` | `yfmcp/capital_structure.py` |
-| 150 | 207 | `_dispatchTool` (104-case switch) | `worker/src/tools.ts` |
-| 143 | 190 | `querySecFilingIndex` | `worker/src/yahoo-finance.ts` |
-| 133 | 174 | `valuation_snapshot` | `yfmcp/valuation.py` |
-| 127 | 234 | `capital_structure` | `yfmcp/capital_structure.py` |
-| 124 | 218 | `extractExposure` | `worker/src/yahoo-finance.ts` |
-| 117 | 288 | `search_filing_text` | `server.py` |
-| 112 | 198 | `_compute_source_status` | `server.py` |
+| 99 | 128 | `evidence_quality` | `yfmcp/evidence.py:967` |
+| 94 | 158 | `_enrich_facts` | `yfmcp/envelope.py:303` |
+| 91 | 313 | `searchFilingText` | `worker/src/sec.ts:1456` |
+| 90 | 229 | `dilutionBridge` | `worker/src/capital-structure.ts:1885` |
+| 87 | 123 | `_convertibles_component` | `yfmcp/capital_structure.py:1428` |
+| 87 | 240 | `computeSourceStatus` | `worker/src/news.ts:336` |
+| 82 | 250 | `extract_exposure` | `yfmcp/tools/exposure.py:1472` |
+| 78 | 183 | `extractChinaExposure` | `worker/src/exposure.ts:1512` |
+| 74 | 215 | `compare_earnings_actual_vs_estimate` | `yfmcp/tools/earnings.py:1017` |
+| 73 | 223 | `get_market_snapshot` | `yfmcp/tools/pricing.py:1854` |
 
-46 functions have CCN ≥ 50 and 210 have CCN ≥ 20.
+0 functions have CCN ≥ 100; 44 have CCN ≥ 50; 286 have CCN ≥ 20.
 
 ### Technology fingerprint
 
 | Area | Evidence |
 |---|---|
-| Languages / runtimes | Python ≥3.11 (`pyproject.toml`, `.python-version` = 3.11; CI uses 3.11). TypeScript 7.0 on Cloudflare Workers (`worker/package.json`, `wrangler.toml` `compatibility_date = 2026-09-21`, `nodejs_als`); CI uses Node 24 |
-| Frameworks | Python: `mcp[cli]` FastMCP (`>=1.6.0,<3`), `yfinance` ≥1.4.1. TS: hand-rolled JSON-RPC MCP handler (`worker/src/mcp.ts`), hand-built Yahoo client (crumb/`yGet`) |
-| Build / deps | `uv.lock` (PyPI), `worker/package-lock.json` (npm); wrangler 4.138 deploy with immutable version upload → candidate canaries → promote (`.github/workflows/deploy-worker.yml`) |
-| Data stores | No database. Evidence store: R2 bucket `yfmcp-evidence` (Worker) / local dir `YFMCP_EVIDENCE_DIR` (Python), content-addressed write-once keys. Process-local TTL caches plus Cloudflare edge cache. JSON registries: `tool_catalog.json`, `worker/src/company-ir-page-registry.json`, `worker/src/news-source-capabilities.json` |
-| Integration points | Upstream HTTP: SEC (`www.sec.gov`, `data.sec.gov`, `efts.sec.gov`), Yahoo (`query1`/`query2.finance.yahoo.com`), GlobeNewswire/Cision RSS, company IR pages, Finnhub, Alpha Vantage, Marketaux, UK Companies House, Thai SEC (`api.sec.or.th`). Downstream: MCP clients over stdio (Python) and HTTP POST `/mcp` (Worker, public) |
-| Config / secrets | Env vars: `EDGAR_CONTACT_EMAIL`, `FINNHUB_API_KEY`, `ALPHA_VANTAGE_API_KEY`, `MARKETAUX_API_TOKEN`, `COMPANIES_HOUSE_API_KEY`, `SEC_OPEN_DATA_API_KEY`, `TOOL_MODE`, `MCP_ENVELOPE_V2`. Worker secrets come from GitHub secrets at deploy |
-| Tests | 80 files / 1,268 `test_` functions in `scripts/`, run as 65 CI steps; about 26 files run the TS through node for execute-both parity. No line-coverage tooling is configured. The coverage signal is strong for the extracted leaf modules and weak for the god-file domains, which are guarded mostly by source-text assertions (Debt #2) |
+| Languages / runtimes | Python ≥3.11 (`pyproject.toml`, `.python-version` 3.11; CI 3.11, `reconciliation.yml` 3.12). TypeScript 7.0.2 (lockfile) on Cloudflare Workers, `compatibility_date = 2026-09-21`, `nodejs_als`; CI Node 24 |
+| Frameworks | Python: `mcp[cli]>=2.2,<3` (lock 2.3.0) as a public `MCPServer` subclass, `yfinance>=1.4.1` (lock 1.7.0). TS: hand-rolled JSON-RPC handler (`mcp.ts`), `@cloudflare/workers-oauth-provider` 1.4.2 for sign-in |
+| Build / deps | `uv.lock` with hashed `uv export --frozen` installs; `worker/package-lock.json`, `npm ci --ignore-scripts`; wrangler 4.173.1; deploy = version upload, candidate smoke, promote (`deploy-worker.yml`) |
+| Data stores | No database. R2 `yfmcp-evidence` (Worker) / `YFMCP_EVIDENCE_DIR` (Python) evidence store. Sign-in adds KV `OAUTH_KV`, `ACCESS_KEYS` and a `KeyUsage` Durable Object, none bound in `wrangler.toml` yet. Shared JSON registries in `yfmcp/data/` and `tool_catalog.json` |
+| Integration points | Upstream: SEC (`www.sec.gov`, `data.sec.gov`, `efts.sec.gov`), Yahoo, GlobeNewswire/Cision, company IR pages (registry allow-list), Finnhub, Alpha Vantage, Marketaux, Companies House, Thai SEC, Cloudflare Access OIDC. Downstream: stdio (Python); HTTP `/mcp` with Bearer, path token, personal key or OAuth (Worker) |
+| Config / secrets | `EDGAR_CONTACT_EMAIL`, provider keys, `MCP_TOKEN`, `AUDIT_TOKEN`, `MCP_AUTH_MODE` (`enforce`), `OAUTH_*`, `TOOL_MODE`, `MCP_ENVELOPE_V2` |
+| Tests | 111 files in `scripts/`; behaviour parity harness with 50 case files; acceptance suite 85 suites / 3,551 tests in CI (PR 373 run). No line-coverage tooling |
 
-## Architecture-at-a-Glance
+## Architecture at a Glance
 
-Diagram: `ARCHITECTURE.mmd` (12 domains, 4 clusters). The contract is identical in `tool_catalog.json`, the Python registry and the Worker `TOOLS`: **97 actions in 12 groups**, with empty set differences in every direction.
+Diagram: `ARCHITECTURE.mmd` (12 domains, 5 clusters). The contract is identical in `tool_catalog.json`, the Python registry and the Worker `TOOL_HANDLERS`: **97 tools in 12 groups**.
 
 | # | Domain | Python | TypeScript | LOC Py / TS |
 |---|---|---|---|---|
-| 1 | Transport and tool registry | `server.py` (tail), `yfmcp/app.py`, `tool_groups.py`, `yfmcp/tools/system.py` | `index.ts`, `mcp.ts`, `tools.ts`, `tool-catalog.ts` | ~900 / ~1,950 |
-| 2 | Envelope, schemas and cross-cutting | `yfmcp/envelope.py`, `schemas.py`, `cache.py`, `util.py`, `validation.py`, `build_info.py`, `version.py` | `response.ts`, `request-context.ts`, `cache.ts`, `validate.ts`; schemas inline in `tools.ts` | ~1,900 / ~1,500 |
-| 3 | Yahoo pricing, technicals, options, screening | `yfmcp/tools/pricing.py`, `yfinance`, `server.py` regions | `yahoo-finance.ts` (Yahoo client + regions) | ~3,500 / ~3,700 |
-| 4 | Yahoo fundamentals, analyst, calendar | `server.py` regions | `yahoo-finance.ts` regions | ~2,400 / ~2,300 |
-| 5 | Third-party fallbacks (key-gated) | `yfmcp/clients/market_providers.py`, `tools/provider_gaps.py`, `server.py` (Companies House) | `yahoo-finance.ts` regions | ~860 / ~885 |
-| 6 | SEC EDGAR retrieval | `yfmcp/clients/edgar.py`, `parsing/html.py`, `filing_search.py`, `sec_facts.py`, `fiscal_calendar.py`, `companyfacts_coverage.py`, `server.py` regions | `filing-search.ts`, `sec-facts.ts`, `fiscal-calendar.ts`, `companyfacts-coverage.ts`, `yahoo-finance.ts` regions | ~5,450 / ~5,350 |
-| 7 | SEC extractors and capital structure | `parsing/extractors.py`, `extraction_rules.py`, `capital_structure.py`, `share_scenarios.py`, `funding_schedule.py`, `driver_ledger.py`, `server.py` regions | matching `.ts` modules + `yahoo-finance.ts` regions | ~7,150 / ~6,900 |
-| 8 | Valuation and reconciliation | `valuation.py`, `valuation_history.py`, `metric_reconciliation.py` | matching `.ts` modules | ~2,470 / ~2,240 |
-| 9 | Earnings intelligence and transcripts | `yfmcp/tools/earnings.py`, `clients/yahoo_transcripts.py`, `earnings_period.py`, `guidance_history.py` | `yahoo-finance.ts` regions, `guidance-history.ts`, `earnings-period.ts`, `transcript-contract.ts` | ~3,200 / ~2,830 |
-| 10 | News and public events | `server.py` only (no module) | `yahoo-finance.ts` only (no module) | ~3,240 / ~3,400 |
-| 11 | Evidence layer | `evidence.py`, `evidence_store.py`, `server.py` (pack orchestration) | `evidence.ts`, `evidence-store.ts`, `evidence-pack.ts` | ~1,775 / ~1,767 |
-| 12 | Thai SEC funds (optional) | `yfmcp/tools/thai_funds.py` | `sec-thailand.ts` | 1,093 / 820 |
+| 1 | Entry, protocol and tool contract | `server.py`, `tool_groups.py`, `yfmcp/app.py`, `schemas.py`, `envelope.py`, `validation.py`, `deprecations.py`, `labels.py`, `tools/system.py` | `index.ts`, `mcp.ts`, `tools.ts`, `schemas.ts`, `response.ts`, `validate.ts`, `tool-catalog.ts`, `deprecations.ts`, `labels.ts` | 3,351 / 4,133 |
+| 2 | Access control and sign-in | none (stdio) | `auth.ts`, `oauth.ts`, `oauth-upstreams.ts`, `access-keys.ts` | 0 / 926 |
+| 3 | Runtime platform (cache, budget, outbound allow-list, telemetry) | `cache.py`, `url_policy.py`, `util.py`, `data/` | `cache.ts`, `request-context.ts`, `url-policy.ts`, `telemetry.ts`, `batch.ts`, `util.ts` | 1,128 / 1,068 |
+| 4 | Provider clients and parsing | `clients/*`, `parsing/*` | `clients/*` | 2,492 / 1,695 |
+| 5 | Market data (pricing, options, screening) | `tools/pricing.py`, `pricing_notices.py`, `exchange_calendars.py` | `pricing.ts`, `pricing-notices.ts`, `exchange-calendars.ts`, `yahoo-finance.ts` (re-exports) | 3,268 / 3,386 |
+| 6 | Fundamentals and analyst | `tools/fundamentals.py` | `fundamentals.ts` | 2,483 / 1,751 |
+| 7 | SEC filings (retrieval, search, XBRL facts) | `tools/sec.py`, `filing_search.py`, `sec_facts.py`, `companyfacts_coverage.py`, `fiscal_calendar.py` | matching `.ts` modules | 5,220 / 4,746 |
+| 8 | SEC extractors, exposure, capital structure | `tools/exposure.py`, `extraction_rules.py`, `exposure_presets.py`, `capital_structure.py`, `share_scenarios.py`, `funding_schedule.py`, `driver_ledger.py` | matching `.ts` modules | 7,433 / 6,934 |
+| 9 | Earnings, guidance, transcripts | `tools/earnings.py`, `guidance_history.py`, `earnings_period.py` | `earnings.ts`, `guidance-history.ts`, `earnings-period.ts`, `transcript-contract.ts` | 3,073 / 3,133 |
+| 10 | News and public events | `tools/news.py`, `news/` (7 providers) | `news.ts`, `news/` (7 providers) | 4,370 / 3,667 |
+| 11 | Valuation and evidence | `tools/valuation.py`, `valuation.py`, `valuation_history.py`, `metric_reconciliation.py`, `tools/evidence_pack.py`, `evidence.py`, `evidence_store.py` | matching `.ts` modules | 4,100 / 4,189 |
+| 12 | Optional providers (Thai SEC; Alpha Vantage, Finnhub, Companies House) | `tools/thai_funds.py`, `tools/provider_gaps.py` | `sec-thailand.ts`, `providers.ts` | 1,798 / 1,514 |
+
+LOC here are physical lines including comments and blanks.
 
 **Structural observations**
-- The **leaf algorithm modules map 1:1** across runtimes, with matching internal import graphs. Examples: capital_structure, share_scenarios, funding_schedule, driver_ledger, extraction_rules, guidance_history, valuation(_history), metric_reconciliation, filing_search, sec_facts, fiscal_calendar, evidence(_store). These are also the only parts with execute-both parity harnesses.
-- The **god files don't hold the same domains**. Python has dedicated EDGAR, HTML-parsing, provider, pricing and earnings modules that TS buries in `yahoo-finance.ts`. TS has a dedicated `evidence-pack.ts` that Python buries in `server.py`. **News/events (~3.3k lines a side) has no module in either runtime.**
-- **Hidden couplings:**
-  - `yfmcp/tools/earnings.py` calls back into `server.py` through a lazy `import server`, creating a cycle.
-  - The Python runtime reads `worker/src/*.json` at run time.
-  - Exhibit tools are filed under earnings in Python but under SEC in TS.
-- **Dangling items:**
-  - `yfmcp/valuation.py:79` `market_inputs_from_quote_summary` is unused. Python feeds valuation from yfinance `.info`, while TS feeds it from raw quoteSummary. That divergence is a parity seam, and choosing one is a planner decision.
-  - `fiscal_year_label` is used only by tests, in both runtimes.
-  - Stale text in `server.py:12384,12399,12445` says "79 individual tools"; the real count is 97.
-  - `tool_groups.py` starts with a UTF-8 BOM.
+- The domain modules now map 1:1 across runtimes. One leftover mismatch: the exhibit tools live in `yfmcp/tools/earnings.py:1253,1294` but in `worker/src/sec.ts:2931`; the catalog files them under SEC.
+- **Import cycles:** Python has a lazy cycle among `yfmcp.tools.{earnings, sec, news, exposure}`, because `exposure.py:1154` and `news.py:1527` import `_resolve_ex991_url` from `tools/earnings.py`, which only re-exports it from `clients/edgar.py:579`. The Worker imports it from `clients/edgar.ts`. In TS, seven modules import constants back from the `yahoo-finance.ts` re-export file, and `news.ts` and `news/identity.ts` import each other.
+- **Sign-in is dormant as configured:** `wrangler.toml` sets `OAUTH_UPSTREAM="access"` and `MCP_AUTH_MODE="enforce"` but binds no `OAUTH_KV`, `ACCESS_KEYS` or `USAGE`, so only the owner token works until those are added.
+- **Dangling items:** `README.md:86` says "11 domain tools" and `tool_groups.py:351` says "113 … 11 grouped tools" (actual 97 in 12 groups); the instructions text at `server.py:414-424` lists 10 domains; `tool_groups.py` has a UTF-8 BOM and mis-decoded characters near line 346; the `auth.ts:4-7` header and the `index.ts:8-10` route list predate personal keys and OAuth; `server.py` carries about 359 unused imports, kept alive because tests import names from it.
 
 ## Production Runtime Profile
 
-**No telemetry available.** No APM/observability MCP is connected, and Cloudflare Workers logs (enabled in `wrangler.toml`) are not reachable from this environment. There are no p50/p95/p99 figures, and no domain can be ranked by operational variance. The closest signals are the deploy workflow's candidate and production smoke summaries. To add the overlay later, export Workers invocation logs (wall time per `tools/call` name) and re-run Step 4.
+**No telemetry available here.** No APM or observability connector is connected, and Workers logs are not reachable from this environment (invocation logs were also turned off in 4.0.4). The repo now has `telemetry-export.yml` and `telemetry-compare.yml`; their exported wall time per tool would feed this section in a later run.
 
 ## Technical Debt
 
-Ranked by remediation value. **[PLANNER]** marks fixes that change output or a fallback, which `CLAUDE.md` reserves for the planner.
+Ranked by remediation value. **[PLANNER]** marks fixes that change output, a warning code, an evidence threshold or a fallback order, which `CLAUDE.md` reserves for the owner.
 
-1. **Python SEC filing tools bypass the shared EDGAR client.**
-   - `list_sec_filings`, `get_filing_outline`, `get_filing_section`, `list_filing_tables` and `get_filing_table` (`server.py:3962–4256`) call `urllib.request.urlopen` directly. They hardcode a placeholder User-Agent, `yahoo-finance-mcp/1.0 admin@example.com`, at 7 sites, so the configured `EDGAR_CONTACT_EMAIL` is ignored and SEC fair-access throttling becomes a risk.
-   - They re-download SEC's ~1 MB `company_tickers.json` on every call (the Worker caches it at `yahoo-finance.ts:5420`), and `ALLOWED_FORMS` excludes 20-F.
-   - Live drift: Python accepts `accession_number` (`server.py:4038`), but the Worker ignores it (`yahoo-finance.ts:8625`).
-   - Fix: route these calls through `yfmcp/clients/edgar.py`. The accession behaviour is a **[PLANNER]** choice.
-2. **Most parity checks test source text, not behaviour.**
-   - `check_tool_sync.py` regex-matches tool names, and about 209 assertions only check that a string appears in the TS source (e.g. `test_worker_sec_provider.py:26-93`). Execute-both harnesses exist only for the extracted modules.
-   - Python re-implements JS number semantics in several places: `_js_json_numbers` at `server.py:5210`, `_js_round` at `parsing/extractors.py:236`, `_js_num` at `extraction_rules.py:188` (missing the 1e21 guard), and two *different* functions both named `_js_number`, at `sec_facts.py:155` and `capital_structure.py:245`.
-   - Probable unconfirmed drift: with `sources=[]`, Python substitutes defaults (`server.py:8282`), while TS passes `[]` (`yahoo-finance.ts:11918`).
-   - Fix: extend the execute-both harness to the god-file domains, and consolidate the JS-number helpers into one module.
-3. **`extractChinaExposure` duplicates `extractExposure`** (`yahoo-finance.ts:16052` / `:16245`; `server.py:11152` / `:11353`).
-   - The China tool hardcodes one issuer's subsidiaries, `["Tongmei","JinMei","BoYu"]` (`yahoo-finance.ts:16138`), and they appear to belong to AXTI.
-   - The generic tool searches only the first 3 entries of `CHINA_NAMED_ENTITIES`.
-   - The two tools have different schemas and status ladders.
-   - There is a dead ternary at `yahoo-finance.ts:16335`, and Python swallows errors with `except Exception: pass` (`server.py:11171`).
-   - Fix: make the China tool a preset over the generic one, with entity lists held as data **[PLANNER]**.
-4. **God files, and the extraction has stalled halfway.** `server.py` has 12,460 lines, 262 top-level functions and 75 inline tool registrations. `yahoo-finance.ts` has 17,790 lines and 423 functions. `_dispatchTool` is a 104-case switch (`tools.ts:2009`). Every CCN ≥ 100 hotspot except `dilution_bridge`, `capital_structure` and `valuation_snapshot` sits inside them. Fix: extract one domain at a time into matching `yfmcp/<x>.py` and `worker/src/<x>.ts` modules, each with a harness.
-5. **Swallowed errors turn a failed read into "no data".**
-   - Python has 54 `except Exception:` handlers followed directly by `pass`, `return` or `continue` (e.g. `server.py:3497, 3568, 3727, 6917, 7820, 11125`).
-   - TS has `catch { /* ignore */ }` at `yahoo-finance.ts:5466, 6211, 7005, 7601, 7779` and 21 `.catch(() => null)` calls.
-   - This contradicts the project's own 2.5.17 rule that a failed read must be distinguished from a missing record.
-   - Fix: audit each silent handler and emit warnings **[PLANNER]** if that needs new warning codes.
-6. **Smoke-test CIK fixtures sit in the production lookup chain.** `SMOKE_TICKER_CIK_FALLBACKS` (11 tickers, `yahoo-finance.ts:535`, consulted at `:5475`; `yfmcp/clients/edgar.py:56`, consulted at `:334`) means those tickers still resolve during an SEC/Yahoo outage while every other ticker fails. Fix: move the map behind a test-only seam **[PLANNER]**, since it changes the fallback order.
-7. **Private MCP SDK internals across a two-major-version range.** `mcp[cli]>=1.6.0,<3` allows both 1.x and 2.x. The code monkey-patches `FastMCP.tool` (`yfmcp/app.py:65,128`) and reads `_tool_manager._tools` (`app.py:299,315`). `yfmcp/tools/system.py:25` swallows any failure into an empty manifest. Each call also gets its own event loop (`asyncio.run` in a thread, `app.py:120`). Fix: pin one major version, use the public API and fail loudly.
-8. **Upstream URLs are hardcoded and scattered.** There are about 15 inline `quoteSummary` and about 11 `v8/finance/chart` variants. The timeseries endpoint uses `query1` in some places and `query2` in others. The companyfacts URL is built 8 times. The Marketaux URL appears in both runtimes. Release 2.5.33 already had to chase a retired Yahoo endpoint. Fix: one endpoint-builder module per runtime, with a shared JSON URL table.
-9. **Deprecated Python standard-library calls.** `asyncio.get_event_loop()` inside coroutines at 8 sites (e.g. `server.py:1551, 1732, 10875`; `edgar.py:90`). `datetime.utcnow()`/`utcfromtimestamp()` at 5 sites (e.g. `server.py:7204`, `util.py:52,122`). Function-local `import urllib.request` repeats the module-level import. Fix: use `get_running_loop()` / `asyncio.to_thread` and `datetime.now(UTC)`.
-10. **Stale comments and leftover compatibility code** after the retirement of the Yahoo tab endpoint (2.5.33). The docstring at `server.py:1405` still describes `get_news(tab=…)`. The legacy `yahoo_finance` aggregate source (`server.py:2187-2277`) and fixture-only `_unpack_company_event_result` (`server.py:2707`) are still carried. Deprecated output fields have no removal plan. Fix: correct the comments now; the deprecation schedule is **[PLANNER]**.
+1. **Python's SEC section and table tools resolve "latest filing" through a legacy function, which breaks parity for 20-F, 6-K, S-1 and amended filings.** `get_sec_filing_section` and `get_sec_filing_table` call `_resolve_latest_sec_doc_url` (`yfmcp/tools/sec.py:2378,2444`), which calls the unregistered `list_sec_filings` (`:2316`). That accepts only 10-K, 10-Q, 8-K and DEF 14A, exact case (`:90-93,122`). On any other form the failure is swallowed (`:2322`) and the string `"None"` is passed on as the URL (`:2380`), which gives INPUT_VALIDATION_ERROR. The Worker resolves any form through `listSecCompanyFilings` (`worker/src/tools.ts:401-410,951`). Fix: resolve through `list_sec_company_filings` as the Worker does, then remove `list_sec_filings` **[PLANNER: output changes for those forms]**. Traced from code; confirm live with a 20-F filer.
+2. **Swallowed errors, and Python logs nothing.** 180 `except Exception` in Python, 75 followed directly by `pass`, `return` or `continue` (e.g. `yfmcp/tools/pricing.py:187,252,502,1075`, `clients/edgar.py:113,487`); no logger anywhere in the package. TS: 7 empty catches and 15 `.catch(() => null)` (e.g. `worker/src/sec.ts:323,849`, `clients/edgar.ts:467,512`, `index.ts:387`). Upstream breakage degrades data with no trace. Fix: one module logger in Python and a telemetry counter in TS, called from these handlers, with no payload change (new warning codes would be **[PLANNER]**).
+3. **A stray test bundle is committed:** `worker/.edge-cache-test-plaiee43/`, holding `index.js` (a 28,322-line esbuild bundle of the 3.3.1 Worker), `harness.mjs`, and `entry.ts`, which leaks a local `/tmp/…` path. It is a leftover temp dir of `scripts/test_worker_yahoo_edge_cache.py:112`, committed in dd135b3 (3.3.1). Nothing references it, and it inflates every size metric. Fix: `git rm -r` it and ignore `worker/.edge-cache-test-*/`.
+4. **Oversized domain modules and functions.** `yfmcp/tools/sec.py` (3,621 lines), `yfmcp/capital_structure.py` (3,567), `worker/src/sec.ts` (3,386), `worker/src/capital-structure.ts` (3,212), `worker/src/pricing.ts` (2,928). Ten Python functions exceed 200 lines (e.g. `get_earnings_call_transcript`, `earnings.py:2136`, 315 lines; `_collect_company_events`, `news.py:1046`, 312). Fix: split along client and domain seams, one function per PR, guarded by the parity harness.
+5. **Duplicated JS-number helpers in Python, with differing behaviour.** `_js_num` (`extraction_rules.py:188`) and `_js_json_numbers` (`util.py:407`) lack the 1e21 guard, and `_js_num` prints 1e-7 as `1e-07`; two functions named `_js_number` disagree (string at `capital_structure.py:245`, float at `sec_facts.py:155`); `_js_round` (`parsing/extractors.py:236`) is another copy; a correct `_es_number` exists at `evidence.py:80`. Fix: one `yfmcp/jsnum.py` built on `_es_number` (**[PLANNER]** only for edge-value output changes).
+6. **Same-name helpers with different behaviour inside each runtime.** TS: two exported `decodeHtmlEntities` (`filing-search.ts:95`, `clients/html.ts:106`) differ on unknown entities; `addYears`, `num`, `round` and `compactExcerpt` are repeated. Python: `_num` returns a bool in `metric_reconciliation.py:55` and `valuation_history.py:80` but a float in `valuation.py:56` and `share_scenarios.py:48`; `_add_years` and `_utc_now_iso` have three copies each. Fix: one exported helper per runtime; rename the bool `_num` to `_is_num`.
+7. **`server.py` is a re-export facade with about 359 unused imports** (ruff F401; 442 across the package). Tests import `server` 97 times. Fix: point tests at the owning modules, then trim the facade to entry-point code.
+8. **China exposure duplicates the generic exposure tool.** About 450 lines are duplicated per runtime (`yfmcp/tools/exposure.py:1266` vs `:1472`; `worker/src/exposure.ts:1512` vs `:1925`). The AXTI subsidiaries in `yfmcp/data/exposure-presets.json:8-9` are searched for every issuer, and only the first 3 named entities are searched (`exposure.py:1520`, `exposure.ts:1963`). Fix: make the China tool a preset over the generic one (**[PLANNER]** for any change to terms or the first-3 slice).
+9. **Placeholder SEC contact used silently, and some URLs still scattered.** With `EDGAR_CONTACT_EMAIL` unset, both runtimes send `contact@example.com` (`yfmcp/clients/edgar.py:27`, `worker/src/clients/edgar.ts:30`), against SEC fair-access policy. Transcript and crumb URLs bypass the endpoint modules (`yfmcp/clients/yahoo_transcripts.py:31,32,371,374`; `worker/src/earnings.ts:522,564`; `worker/src/clients/yahoo.ts:54`). Fix: fail the deploy when the variable is unset; move the URLs into `endpoints.*`.
+10. **Stale comments and compat code without a removal plan.** Comments still describe Yahoo "tab" fetches (`yfmcp/news/providers/yahoo.py:229,287`; `news.py:1085`) while both feeds read the same `yf.Search`, which is fetched twice per call (`news.py:1121`, `worker/src/news.ts:802,820`); `exposure-presets.json:3` says Python reads `worker/src`; the 1.x envelope can still be enabled with `MCP_ENVELOPE_V2=false` (`envelope.py:26`, `response.ts:47`). Fix: correct the comments, fetch the search once, and date the envelope removal **[PLANNER]**.
+
+Just below the line: six `*ForTests` setters are exported from production modules, including auth (`oauth.ts:85`, `access-keys.ts:285,291,296`); Python's default date uses host-local `date.today()` (`fundamentals.py:890,1052`) while the Worker uses UTC (**[PLANNER]**); per-call `asyncio.run` in a thread remains (`yfmcp/app.py:92`, nested again at `news.py:1121`).
 
 ## Security Findings
 
-**Hardcoded credentials: none found** in tracked files or git history (only test placeholders). No `SECRETS.local.md` is needed. The two High findings (S-01, S-02) and S-05 were re-verified against the source by the planner.
+**Hardcoded credentials: none found** in tracked files or git history; only fake test values (e.g. `scripts/test_provider_gap_routing.py:180` "pro…", `scripts/test_url_policy.py:200` "prov…"). No `SECRETS.local.md` is needed. The full ranked scan, dependency table and remediation log are in `SECURITY_FINDINGS.md`. No finding is Critical or High. Summary:
 
-| ID | CWE | Sev. | file:line | Finding | Remediation |
-|---|---|---|---|---|---|
-| S-01 | CWE-918 SSRF | **High** | `worker/src/yahoo-finance.ts:13268` (`parsePublicTranscript`), `:16787` (`classifyEarningsSourceUrl`), `:16801` (`fetchPublicHtml`); exposed at `tools.ts:574,566` | **The public Worker is an open fetch proxy.** `parse_public_transcript` checks only for `https://`, and `index_earnings_release` treats any non-SEC https URL as company IR. Both fetch with no host allow-list, follow redirects, and return up to 5 MB as text to anonymous callers | Host allow-list (SEC Archives, Yahoo transcript, approved IR-registry hosts via `companyIrPageUrlAllowed`), `redirect:"manual"` with re-validation of each hop **[PLANNER: behaviour change in both runtimes]** |
-| S-02 | CWE-306 / CWE-770 | **High** | `worker/src/index.ts:111-148`; paid sinks `yahoo-finance.ts:279` (AV), `:388` (Marketaux), `:11402` (Finnhub), `:15831` (Companies House); denial memo `:238` | **`/mcp` has no auth and no rate limit, but spends paid or quota-limited keys.** Varying the arguments skips the caches, and `sources:["marketaux"]` forces a call. Draining a quota triggers a 6-hour denial memo that blocks every legitimate user | Bearer token or Cloudflare Access on `/mcp`, a Workers Rate Limiting binding, and a per-caller paid-provider budget **[PLANNER]** |
-| S-03 | CWE-770 | Medium | `worker/src/mcp.ts:39-41`, `index.ts:118` | JSON-RPC batches of any size run under `Promise.all` with no body cap, which amplifies S-01 and S-02 | Cap at about 10 entries per batch and about 256 KB per body; limit concurrency |
-| S-04 | CWE-918 SSRF | Medium | `yfmcp/tools/earnings.py:1039-1050`, `:129-138`, `:346` | Python mirror of S-01. `urlopen` follows https→http redirects, so on a user's machine a prompt injection could reach `localhost` or `169.254.169.254`. The existing `file://` test only covers `_validate_sec_url` | Same allow-list plus a redirect handler that re-validates each hop and rejects private IPs; add tests |
-| S-05 | CWE-22 Path traversal | Medium | `yfmcp/evidence_store.py:51-56` (`LocalDirStore.list`); callers `server.py:12122,12183,12367` | `list()` builds `root / prefix` from an unvalidated ticker and runs `rglob`, skipping the `_path()` guard. `get_eps_revisions(ticker="../../..")` lists `.json` file stems outside the store and can walk the whole filesystem. Python only, and only when `YFMCP_EVIDENCE_DIR` is set | Validate the prefix and require `root in base.resolve().parents`; call `_validate_ticker` in the callers |
-| S-06 | CWE-1333 ReDoS | Low | `worker/src/yahoo-finance.ts:12379` | An unescaped ticker is interpolated into `new RegExp` in `verifyCompanyEvent` | Escape it, or validate tickers centrally in `_dispatchTool` |
-| S-07 | CWE-250/732 | Medium | `.github/workflows/deploy-worker.yml` | No top-level `permissions:`. Jobs that hold `CLOUDFLARE_API_TOKEN` also run `npm ci`, which runs package lifecycle scripts | Set `permissions: contents: read`, use `npm ci --ignore-scripts`, and put the Cloudflare secrets in a protected GitHub Environment |
-| S-08 | CWE-732 | Low | `.github/workflows/ir-source-discovery.yml:8-10,42` | A write token persists in `.git/config` while the job parses untrusted websites; it then force-pushes | Split into a read-only discovery job and a separate write job; set `persist-credentials: false` and use `--force-with-lease` |
-| S-09 | CWE-829 | Low | all workflows | Actions are pinned to mutable major tags, including in jobs that hold secrets | Pin to commit SHAs and let Dependabot update them |
-| S-10 | CWE-1395 | Medium | `uv.lock`; `ci.yml:77` | pip-audit: **38 known vulnerabilities in 9 packages** (urllib3 2.3.0, requests 2.32.3, soupsieve, protobuf, anyio, httpx2/httpcore2, pygments, python-dotenv). CI's `pip install -e .` ignores the lockfile | Run `uv lock --upgrade-package …`, install with `uv sync --frozen` in CI, and gate on pip-audit |
-| S-11 | CWE-1395 | Low | `worker/package-lock.json` | Production dependencies are clean. The dev toolchain (wrangler → miniflare → undici/sharp) has 4 high advisories and runs with the Cloudflare token in deploy | Bump wrangler to ≥4.149 and add `npm audit` to CI |
-| S-12 | CWE-209 | Low | `worker/src/index.ts:141-145`, `mcp.ts:59-62`, `evidence-pack.ts:418,459` | Raw exception messages are returned to anonymous callers. Provider tokens are already redacted | Return generic messages and log the details server-side |
-| S-13 | CWE-942 | Low | `worker/src/index.ts:45-51` | `Access-Control-Allow-Origin: *` on an unauthenticated endpoint that spends quota lets browsers amplify S-02 | Restrict origins once auth exists |
-| S-14 | CWE-400 | Low | `worker/src/yahoo-finance.ts:9957-9971` | Chunked IR responses are buffered in full before the size check | Stream with a byte cap, as `fetchPublicHtml` does |
-| S-15 | CWE-1188 | Low | `yahoo-finance.ts:5078`, `edgar.py:24`, `wrangler.toml:6` | A placeholder EDGAR contact is used when the secret is unset. `preview_urls = true` exposes candidate versions, which carry production secrets | Warn in `/health` or fail closed; put preview URLs behind Cloudflare Access |
+| ID | CWE | Sev. | file:line | Finding |
+|---|---|---|---|---|
+| SEC-01 | CWE-598 | Medium | `worker/src/auth.ts:27,82-85`; `oauth.ts:136` | The owner token and personal keys are still accepted as `/mcp/<token>`, even with sign-in on, and the 401 body advertises that form. Stored logs no longer record it, but live tail, preview versions and client configs still carry it |
+| SEC-02 | CWE-770 | Medium | `worker/src/oauth.ts:187-214` | When sign-in is active, `/oauth/register` and `/authorize` are anonymous, have no rate limit and write to KV |
+| SEC-03 | CWE-668 | Medium | `worker/wrangler.toml:6` | `preview_urls = true` keeps every uploaded version, including older weaker ones, reachable with production secrets |
+| SEC-04 | CWE-770 | Medium | `worker/src/auth.ts:112`; `oauth.ts:163-174` | Owner-token and OAuth callers skip the per-person usage meter, so paid provider quota has no per-person cap |
+| SEC-05 | CWE-522/250 | Low–Med | `.github/workflows/ir-source-discovery.yml:8-10,25,42` | Write token persisted while fetching arbitrary company sites; force-push |
+| SEC-06 | CWE-1188 | Low | `worker/src/index.ts:150-153`; `auth.ts:113` | A missing `MCP_AUTH_MODE` falls back to "grace" with paid providers on |
+| SEC-07 | CWE-918 | Low | `worker/src/oauth.ts:28,338` | The OAuth library may fetch caller-chosen client metadata URLs (unconfirmed) |
+| SEC-08 | CWE-209 | Low | `worker/src/index.ts:370-376`; `mcp.ts:60-63` | Raw exception messages outside the tool wrapper |
+| SEC-09 | CWE-400 | Low | `index.ts:306-309`; `news/providers/company-ir-page.ts:106-112`; `globenewswire.ts:131-137` | Chunked bodies buffered before the size check |
+| SEC-10 | CWE-287 | Low | `worker/src/oauth-upstreams.ts:458-468` | A missing `email_verified` is treated as verified |
+| SEC-11 | CWE-1188 | Low | `worker/src/clients/edgar.ts:30` | Placeholder EDGAR contact |
+| SEC-12 | CWE-185 | Low | `worker/src/news.ts:1488` | Ticker unescaped in `new RegExp` (no ReDoS; `.` acts as a wildcard) |
+| SEC-13 | CWE-1333 | Low | `uv.lock` | soupsieve 2.10 (3 advisories) is still locked for Python 3.11.0–3.11.4; CI and newer patch releases get 4.1 |
+| SEC-14 | CWE-200 | Info | `worker/src/index.ts:186-198` | Public `/health` shows build SHA and cache stats |
+| SEC-15 | CWE-1104 | Info | `pyproject.toml`; `ci.yml:322-326` | Loose upper bounds; `MCP_TOKEN` available to same-repo PR CI |
 
-**Defences that hold:** every `document_url` path pins `https://www.sec.gov/Archives/`; evidence `get` and `put` are guarded; provider tokens are URL-encoded and redacted; `/audit/mcp` uses a constant-time token comparison; the CI secrets file is mode 0600, never echoed, and removed with `if: always()`.
+October findings: S-01, S-03, S-04, S-05, S-06, S-07, S-09, S-10, S-11 and S-13 are **fixed**; S-02, S-12 and S-14 are **partly fixed**; S-08 and S-15 are **still open** (now SEC-05, SEC-03 and SEC-11).
 
 ## Documentation Gaps
 
-1. **No current-state architecture or runtime-mapping doc.** Nothing explains which domain lives where in each runtime, or why the god files split differently (e.g. EDGAR is a module in Python but buried in TS; evidence-pack is the reverse). `docs/provider-runtime-guidance.md` (2,663 lines) is an append-only per-release log, so a newcomer has to replay 40+ release sections to learn current behaviour. `.git-blame-ignore-revs` cites a `REFACTORING_PLAN.md` that does not exist.
-2. **How parity is enforced is undocumented.** `CLAUDE.md` demands strict parity but doesn't say which tests execute both runtimes and which only check source text. It also doesn't cover the JS-number emulation rules (`_js_round`, `_js_number` ×2, the 1e21 guard), which are the most fragile part of the mirror.
-3. **The public Worker's security model.** The README says "public data only" but says nothing about `/mcp` being unauthenticated, that paid provider keys are spent on anonymous calls, which tools fetch caller-supplied URLs, or the 6-hour provider-denial memo and how one caller can trigger it for everyone.
-4. **Cross-runtime couplings and test seams in production.** Undocumented: Python reads `worker/src/*.json` at run time; `yfmcp/tools/earnings.py` back-imports `server`; `SMOKE_TICKER_CIK_FALLBACKS` steers production CIK resolution; the valuation inputs differ by runtime (yfinance `.info` vs raw quoteSummary).
-5. **Stale in-code docs.** `server.py:12384,12399,12445` says "79 individual tools" (actual 97). The `server.py:1405` docstring describes the retired Yahoo `tab` endpoint. The deprecated output fields (`server.py:4527, 7890, 8005`) have no documented removal plan.
+1. **The Worker's access model.** `README.md` still presents a public endpoint and says nothing about `MCP_AUTH_MODE=enforce`, the owner token, personal keys or sign-in. The only description is a release section in `docs/provider-runtime-guidance.md:2676-2708`, which still tells claude.ai users to put the token in the URL. Nothing says that sign-in and personal keys need KV and Durable Object bindings before they work.
+2. **Current behaviour is still spread across an append-only release log.** `docs/provider-runtime-guidance.md` now has 133 release sections. `docs/architecture.md` helps with the module map, but a newcomer still has to replay releases to learn what a tool does today.
+3. **How parity is enforced.** The behaviour harness and its 50 case files are not described where a newcomer would look, nor which areas still rely on the 26 source-text test files, nor the JS-number emulation rules (Debt #5).
+4. **Sign-in code comments.** The `auth.ts` header, the `index.ts` route list and the `oauth.ts` upstream examples (GitHub, Google) describe an earlier design.
+5. **Stale counts and text.** `README.md:86` (11 domain tools), `tool_groups.py:351` (113 / 11), `server.py:414-424` (10 domains), the tab-fetch comments, and the `exposure-presets.json` header.
 
 ## Relative Scale
 
 | Input | Value |
 |---|---|
-| Production KSLOC (Python + TS, scc "Code") | 59.1 |
-| COCOMO-II index, production code: `2.94 × 59.1^1.10` | **≈ 261** |
-| All-code KSLOC (incl. tests, docs, config) | 91.0 |
-| COCOMO-II index, all code: `2.94 × 91.0^1.10` | ≈ 420 |
+| Production KSLOC (Python + TS) | 64.1 (October 59.1) |
+| COCOMO-II index, production code: `2.94 × 64.1^1.10` | **≈ 286** (October ≈ 261) |
+| All-code KSLOC, excluding the stray bundle | ≈ 123.8 |
+| COCOMO-II index, all code: `2.94 × 123.8^1.10` | ≈ 589 |
 
-This is a **relative size and complexity index** for ranking this system against others. It is not an estimate of how long modernization will take or what it will cost. The formula assumes traditional human-team productivity, which agentic transformation does not follow, so no person-months, schedule, cost or date are given. One caveat specific to this system: about half the KSLOC is the deliberate second implementation, so the "unique logic" scale is roughly half the index suggests.
+This is a **relative size and complexity index** for ranking systems against each other. It is not a timeline or a cost: the formula assumes human-team productivity, which agentic work does not follow, so no person-months, schedule, cost or date are given. As in October, about half the KSLOC is the deliberate second implementation. The growth since October is mostly the cost of splitting god files into modules with their own headers and imports, not new logic.
+
+## Target versions
+
+| Component | Version | Support ends | Checked (source, date) | Status |
+|---|---|---|---|---|
+| Python (runtime and CI) | 3.11 (newest 3.15.3) | 31 Oct 2027 | endoflife.date/python, 2026-12-23 | ends soon |
+| Node.js (CI) | 24 LTS (newest LTS 26) | 30 Apr 2028 (active support ended 20 Oct 2026) | endoflife.date/nodejs, 2026-12-23 | supported |
+| TypeScript | 7.0.2 locked (registry latest 7.1.2) | none published | npm registry, 2026-12-23 | supported |
+| wrangler | 4.173.1 locked (latest 4.177.0) | none published | npm registry, 2026-12-23 | supported |
+| Workers compatibility date | 2026-09-21 | none published | `wrangler.toml` | supported |
+| `mcp` Python SDK | 2.3.0 locked (latest 2.4.1) | none published | PyPI, 2026-12-23 | supported |
+| `yfinance` | 1.7.0 locked (latest 1.9.0) | none published | PyPI, 2026-12-23 | supported |
+| `@cloudflare/workers-oauth-provider` | 1.4.2 (latest 1.5.0) | none published | npm registry, 2026-12-23 | supported |
+
+Nothing is out of support. Python 3.11 is the one to plan for: it loses security fixes on 31 Oct 2027, while 3.12 to 3.15 last longer. Moving CI and `.python-version` to a newer Python is a same-stack uplift (`/code-modernization:modernize-uplift`). `reconciliation.yml` already runs 3.12, so two CI Pythons are in use. Node 24 is past active support but keeps security fixes to April 2028; Node 26 is the newest LTS.
 
 ## Recommended Modernization Pattern
 
-**Refactor (in place, same stack) → `/modernize-transform`, applied one domain at a time with the same language as source and target.** Both runtimes are on current toolchains (Python 3.11, TS 7, wrangler 4, compatibility date 2026-09), so there is no version uplift to do. A rebuild would throw away about 40 releases of hard-won SEC-extraction rules recorded in `provider-runtime-guidance.md`. The debt is structural:
-- **two god files**
-- **a parity net that is strong only where code was already extracted**
-- **an unauthenticated public fetch surface**
+**Refactor (in place, same stack) → `/code-modernization:modernize-transform`, one domain at a time, same language as source and target.** The October plan has largely been carried out: the god files are gone, the parity harness exists and the High security findings are closed. A rebuild or rearchitecture is not warranted. The remaining work, in order:
+1. Close the Medium security items in `SECURITY_FINDINGS.md`: retire the path token once sign-in is live and rotate the token, rate-limit the OAuth endpoints, turn off preview URLs, and meter OAuth and owner callers. Several are **[PLANNER]** behaviour changes.
+2. Fix the Python SEC section and table parity break (Debt #1), add logging to swallowed errors (Debt #2), and remove the stray bundle (Debt #3).
+3. Continue extraction inside the large domain modules (`sec.*`, `capital_structure.*`, `pricing.*`), one function per PR, and merge duplicated helpers (Debt #5, #6).
+4. Plan the Python 3.11 move before October 2027 (`modernize-uplift`).
 
-The plan is therefore:
-1. Close the two High security findings (S-01 SSRF, S-02 auth and rate limit) as planner-approved behaviour changes in both runtimes. The quick wins (S-05, S-07, S-10) can run alongside, via `/modernize-harden`.
-2. Then use `/modernize-transform` to extract one domain at a time out of `server.py` and `yahoo-finance.ts` into matching 1:1 `yfmcp/<x>.py` and `worker/src/<x>.ts` modules. Each extraction lands with an execute-both parity harness that replaces the source-text assertions. Order: news/events (no module on either side), then SEC retrieval, the exposure extractors and pricing/options.
-
-Fast local CI (3–4 min) makes this low-risk, provided each step respects the off-limits list in `PREFLIGHT.md` (frozen MCP contract, fixtures as oracle, two runtimes changed together). One question this assessment flags but does not answer: should the system keep two runtimes at all? Retiring the Python runtime in favour of the Worker, or the reverse, would roughly halve the code. That is a Rearchitect decision with consequences for local stdio users, and it belongs to `/modernize-brief` and the owner, not this pass.
+The open question from October still stands: whether to keep two runtimes at all. With sign-in only in the Worker, the runtimes are drifting apart in scope, which makes it a fair question for `/code-modernization:modernize-brief` and the owner.

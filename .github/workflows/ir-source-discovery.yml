@@ -6,16 +6,22 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   discover:
     runs-on: ubuntu-latest
+    # Write access is needed only by the last step, which pushes the review branch and opens the PR.
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
+      # The discovery script fetches arbitrary company websites, so the token is not left in .git/config
+      # while it runs; only the last step receives it.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
@@ -39,7 +45,9 @@ jobs:
           git switch -C automation/ir-source-review
           git add yfmcp/data/company-ir-page-registry.json
           git commit -m "chore: refresh IR source review queue"
-          git push --force origin automation/ir-source-review
+          basic_auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$basic_auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic_auth" push --force origin automation/ir-source-review
           if gh pr view automation/ir-source-review --json number --jq .number >/dev/null 2>&1; then
             exit 0
           fi

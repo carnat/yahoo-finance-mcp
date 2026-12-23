@@ -51,7 +51,7 @@ not globally coordinated, and may miss across isolates or data centers.
 
 Requirements:
 
-- Python 3.11+
+- Python 3.11.5+
 - `uv`
 
 ```bash
