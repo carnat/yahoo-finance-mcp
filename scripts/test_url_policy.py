@@ -39,6 +39,8 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = ROOT / "worker"
+# Test bundles run in Node, which has no "cloudflare:workers" module.
+CF_WORKERS_SHIM = f"--alias:cloudflare:workers={WORKER / 'test-shims' / 'cloudflare-workers.mjs'}"
 ESBUILD = WORKER / "node_modules" / ".bin" / "esbuild"
 
 HOST = "URL host not allowed"
@@ -359,7 +361,7 @@ def _run_harness() -> dict:
             encoding="utf-8",
         )
         subprocess.run(
-            [str(ESBUILD), str(entry), "--bundle", "--format=esm", "--platform=node",
+            [str(ESBUILD), str(entry), "--bundle", CF_WORKERS_SHIM, "--format=esm", "--platform=node",
              f"--outfile={bundle}", "--log-level=error"],
             cwd=WORKER, check=True, capture_output=True, text=True, timeout=120,
         )

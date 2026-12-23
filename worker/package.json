@@ -1,6 +1,6 @@
 {
   "name": "yahoo-finance-mcp-worker",
-  "version": "4.0.4",
+  "version": "4.1.0",
   "private": true,
   "scripts": {
     "dev": "wrangler dev",
@@ -12,5 +12,8 @@
     "@cloudflare/workers-types": "^5.20260924.1",
     "typescript": "^7.0.2",
     "wrangler": "^4.149.0"
+  },
+  "dependencies": {
+    "@cloudflare/workers-oauth-provider": "1.4.2"
   }
 }

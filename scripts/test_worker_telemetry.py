@@ -35,6 +35,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = ROOT / "worker"
+# Test bundles run in Node, which has no "cloudflare:workers" module.
+CF_WORKERS_SHIM = f"--alias:cloudflare:workers={WORKER / 'test-shims' / 'cloudflare-workers.mjs'}"
 ESBUILD = WORKER / "node_modules" / ".bin" / "esbuild"
 
 TOKEN = "tok-telemetry-7c1e9b44d02a-SECRET"
@@ -227,7 +229,7 @@ def _run() -> dict:
         )
         bundle = tmp_path / "worker.mjs"
         subprocess.run(
-            [str(ESBUILD), str(entry), "--bundle", "--format=esm", "--platform=node",
+            [str(ESBUILD), str(entry), "--bundle", CF_WORKERS_SHIM, "--format=esm", "--platform=node",
              f"--outfile={bundle}", "--log-level=error"],
             cwd=WORKER, check=True, capture_output=True, text=True, timeout=180,
         )

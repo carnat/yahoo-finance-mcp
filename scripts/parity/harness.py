@@ -54,6 +54,8 @@ from typing import Any, Callable
 ROOT = Path(__file__).resolve().parents[2]
 WORKER = ROOT / "worker"
 ESBUILD = WORKER / "node_modules" / ".bin" / "esbuild"
+# Test bundles run in Node, which has no "cloudflare:workers" module.
+CF_WORKERS_SHIM = f"--alias:cloudflare:workers={WORKER / 'test-shims' / 'cloudflare-workers.mjs'}"
 RUNNER = Path(__file__).with_name("runner.mjs")
 FIXTURES = ROOT / "fixtures" / "parity"
 
@@ -261,7 +263,7 @@ def _bundle() -> Path:
     entry.write_text("\n".join(lines) + "\n", encoding="utf-8")
     bundle = out_dir / "bundle.mjs"
     subprocess.run(
-        [str(ESBUILD), str(entry), "--bundle", "--format=esm", "--platform=node",
+        [str(ESBUILD), str(entry), "--bundle", CF_WORKERS_SHIM, "--format=esm", "--platform=node",
          f"--outfile={bundle}", "--log-level=error"],
         cwd=WORKER, check=True, capture_output=True, text=True, timeout=180,
     )
