@@ -488,6 +488,11 @@ def release_observation(release: dict | None, metric: str, period: dict, reporti
                 rejected += 1
                 continue
             word = c.group(8)
+            # An amount in millions is never a per-share figure: "increased net income and diluted earnings per share by
+            # $207 million and $0.03" (4.2.5).
+            if word and spec["unit"] == "per_share":
+                rejected += 1
+                continue
             if word:
                 scale = _SCALE[word.lower()]
                 scale_basis = "AS_WRITTEN"

@@ -3195,18 +3195,24 @@ export function companiesHouseFilings(companyNumber: string, payload: Record<str
   });
 }
 
-function normalizedCompanyName(name: string): string {
-  return name.toUpperCase().replace(/&/g, " AND ").replace(/[^A-Z0-9 ]/g, " ")
-    .replace(/\b(?:PUBLIC LIMITED COMPANY|PLC|LIMITED|LTD|HOLDINGS?|GROUP|THE)\b/g, " ")
-    .replace(/\s+/g, " ").trim();
+function normalizedCompanyName(name: string, fullName: boolean): string {
+  const s = name.toUpperCase().replace(/&/g, " AND ").replace(/[^A-Z0-9 ]/g, " ");
+  // The full name keeps its legal form, in one spelling: "PLC" and "Public Limited Company" are the same form.
+  return (fullName
+    ? s.replace(/\bPUBLIC LIMITED COMPANY\b/g, "PLC").replace(/\bLIMITED\b/g, "LTD").replace(/\bTHE\b/g, " ")
+    : s.replace(/\b(?:PUBLIC LIMITED COMPANY|PLC|LIMITED|LTD|HOLDINGS?|GROUP|THE)\b/g, " ")
+  ).replace(/\s+/g, " ").trim();
 }
 
-/** The search result that names the issuer, preferring active companies; null when none does. */
-export function pickCompaniesHouseMatch(issuerName: string, payload: Record<string, unknown>): Record<string, unknown> | null {
+/**
+ * The search result that names the issuer, preferring active companies; null when none does. With `fullName` the legal
+ * form must match too: "Apple Inc." is not the dissolved "APPLE INC LTD" (4.2.5).
+ */
+export function pickCompaniesHouseMatch(issuerName: string, payload: Record<string, unknown>, fullName = false): Record<string, unknown> | null {
   const items = Array.isArray(payload.items) ? payload.items as Record<string, unknown>[] : [];
-  const wanted = normalizedCompanyName(issuerName);
+  const wanted = normalizedCompanyName(issuerName, fullName);
   if (!wanted) return null;
-  const exact = items.filter((i) => normalizedCompanyName(String(i.title ?? "")) === wanted);
+  const exact = items.filter((i) => normalizedCompanyName(String(i.title ?? ""), fullName) === wanted);
   const active = exact.find((i) => String(i.company_status ?? "") === "active");
   return active ?? exact[0] ?? null;
 }

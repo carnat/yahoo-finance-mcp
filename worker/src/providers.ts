@@ -552,6 +552,8 @@ export async function getUkCompanyFilings(
     return JSON.stringify({ error: true, code: "INPUT_VALIDATION_ERROR", message: "company_number must be an 8-character Companies House number, e.g. 01234567 or SC123456." });
   }
   let matchedBy = "company_number";
+  // Outside London the issuer is usually not a UK company, and a small UK company can carry its name.
+  let nonUkListing = false;
   let company: Record<string, unknown> | null = null;
   try {
     if (!number) {
@@ -565,7 +567,8 @@ export async function getUkCompanyFilings(
           return JSON.stringify({ error: true, code: "PROVIDER_ERROR", message: "Yahoo issuer name could not be read; retry.", retryable: true });
         }
         matchedBy = "ticker_issuer_name";
-        if (!/\.(?:L|IL)$/i.test(ticker)) {
+        nonUkListing = !/\.(?:L|IL)$/i.test(ticker);
+        if (nonUkListing) {
           warnings.push({ code: "NON_UK_LISTING", message: `${ticker} is not a London listing; the match is by issuer name only.`, severity: "info" });
         }
       }
@@ -574,7 +577,7 @@ export async function getUkCompanyFilings(
       }
       const search = await companiesHouseGet(`/search/companies?q=${encodeURIComponent(name)}&items_per_page=20`, key);
       if (!search.body) return companiesHouseError(search.status, "company search");
-      const match = pickCompaniesHouseMatch(name, search.body);
+      const match = pickCompaniesHouseMatch(name, search.body, nonUkListing);
       if (!match) {
         const items = Array.isArray(search.body.items) ? search.body.items as Record<string, unknown>[] : [];
         return JSON.stringify({

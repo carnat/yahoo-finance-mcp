@@ -172,6 +172,8 @@ type CompanyEventCollectionResult = {
   budgetStarvedSources?: string[];
   /** Selected sources the operator disabled (2.16.0); never serialized. */
   disabledSources?: string[];
+  /** Official-source items collected but dropped by the newest-first cap, per source (4.2.5); never serialized. */
+  cutCounts?: Record<string, number>;
 };
 function evidenceClassFor(sourceType: unknown): string {
   const source = _str(sourceType);
@@ -333,6 +335,24 @@ function collectionStatus(items: Record<string, unknown>[], sourcesUsed: string[
   }
   return null;
 }
+/** Which official source an item counts for in sourceStatus; null for the aggregators, whose collectors count their own. */
+function officialSourceOf(item: Record<string, unknown>): string | null {
+  const type = _str(item.sourceType);
+  if (type.includes("sec")) return "sec";
+  if (type === "newswire" || type === "company_ir_page") return type;
+  return type === "company_ir" || type === "press_release" ? "company_ir" : null;
+}
+/** Official-source items in `before` that a cap left out of `after`, added to the counts an earlier cap left (4.2.5). */
+function cutBySource(before: Record<string, unknown>[], after: Record<string, unknown>[], prior: Record<string, number> = {}): Record<string, number> {
+  const counts: Record<string, number> = { ...prior };
+  for (const [items, sign] of [[before, 1], [after, -1]] as const) {
+    for (const item of items) {
+      const source = officialSourceOf(item);
+      if (source) counts[source] = (counts[source] ?? 0) + sign;
+    }
+  }
+  return counts;
+}
 function computeSourceStatus(
   sourcesUsed: string[],
   warnings: Record<string, unknown>[],
@@ -341,7 +361,16 @@ function computeSourceStatus(
   sourceDiagnostics: Record<string, unknown> = {},
   budgetStarvedSources: string[] = [],
   disabledSources: string[] = [],
+  cutCounts: Record<string, number> = {},
 ): Record<string, unknown> {
+  // The counts of an official source whose items were collected. Newer news can fill the capped answer, so the status and
+  // the counts are of what was collected, and the items left out are reported as Finnhub's are (4.2.5: SEC read
+  // EMPTY_RESULT for a window that held an 8-K).
+  const collected = (source: string, returnedCount: number): { count: number; cut: Record<string, unknown> } => {
+    const truncatedCount = Math.max(0, cutCounts[source] ?? 0);
+    const count = returnedCount + truncatedCount;
+    return { count, cut: truncatedCount > 0 ? { acceptedCount: count, returnedCount, truncatedCount, hasMoreAccepted: true } : {} };
+  };
   const warningCodes = new Set(warnings.map(w => _str(w.code)));
   const warningMsgs = warnings
     .filter(w => _str(w.code) === "SOURCE_UNAVAILABLE")
@@ -404,7 +433,8 @@ function computeSourceStatus(
     if (_str(secDiagnostic.status) === "NOT_ELIGIBLE") {
       result.sec = { status: "NOT_ELIGIBLE", rawCount: 0, filteredCount: 0, ...secDiagnostic };
     } else if (sourcesUsed.includes("sec")) {
-      result.sec = { status: secItems.length > 0 ? "OK" : "EMPTY_RESULT", rawCount: secItems.length, filteredCount: secItems.length };
+      const { count, cut } = collected("sec", secItems.length);
+      result.sec = { status: count > 0 ? "OK" : "EMPTY_RESULT", rawCount: count, filteredCount: count, ...cut };
     } else if (warningMsgs.some(m => m.includes("sec submissions"))) {
       result.sec = { status: "PROVIDER_ERROR", rawCount: 0, filteredCount: 0 };
     } else {
@@ -523,9 +553,10 @@ function computeSourceStatus(
     const diagnostic = (sourceDiagnostics.company_ir && typeof sourceDiagnostics.company_ir === "object")
       ? sourceDiagnostics.company_ir as Record<string, unknown>
       : {};
+    const { count, cut } = collected("company_ir", companyIrItems.length);
     let companyIrStatus = "EMPTY_RESULT";
     if (sourcesUsed.includes("company_ir")) {
-      companyIrStatus = companyIrItems.length > 0 ? "OK" : "EMPTY_RESULT";
+      companyIrStatus = count > 0 ? "OK" : "EMPTY_RESULT";
     } else if (warningCodes.has("COMPANY_WEBSITE_NOT_AVAILABLE")) {
       companyIrStatus = "WEBSITE_NOT_AVAILABLE";
     } else if (warningCodes.has("COMPANY_IR_DISCOVERY_BUDGET_EXHAUSTED")) {
@@ -541,15 +572,16 @@ function computeSourceStatus(
     } else if (isYfError) {
       companyIrStatus = "PROVIDER_ERROR";
     }
-    result.company_ir = { status: companyIrStatus, rawCount: companyIrItems.length, filteredCount: companyIrItems.length, ...diagnostic };
+    result.company_ir = { status: companyIrStatus, rawCount: count, filteredCount: count, ...diagnostic, ...cut };
   }
   if (selectedSources.includes("company_ir_page")) {
     const diagnostic = (sourceDiagnostics.company_ir_page && typeof sourceDiagnostics.company_ir_page === "object")
       ? sourceDiagnostics.company_ir_page as Record<string, unknown>
       : {};
+    const { count, cut } = collected("company_ir_page", companyIrPageItems.length);
     let companyIrPageStatus = _str(diagnostic.status) || "EMPTY_RESULT";
     if (sourcesUsed.includes("company_ir_page") && !companyIrPageStatus) {
-      companyIrPageStatus = companyIrPageItems.length > 0 ? "APPROVED_SOURCE_OK" : "EMPTY_RESULT";
+      companyIrPageStatus = count > 0 ? "APPROVED_SOURCE_OK" : "EMPTY_RESULT";
     } else if (warningCodes.has("COMPANY_IR_PAGE_VALIDATION_FAILED")) {
       companyIrPageStatus = "SOURCE_VALIDATION_FAILED";
     } else if (warningCodes.has("COMPANY_IR_PAGE_REVALIDATION_DUE")) {
@@ -557,14 +589,16 @@ function computeSourceStatus(
     }
     result.company_ir_page = {
       status: companyIrPageStatus,
-      rawCount: companyIrPageItems.length,
-      filteredCount: companyIrPageItems.length,
+      rawCount: count,
+      filteredCount: count,
       ...diagnostic,
+      ...cut,
     };
   }
   if (selectedSources.includes("newswire")) {
     if (sourcesUsed.includes("newswire")) {
-      result.newswire = { status: newswireItems.length > 0 ? "OK" : "EMPTY_RESULT", rawCount: newswireItems.length, filteredCount: newswireItems.length };
+      const { count, cut } = collected("newswire", newswireItems.length);
+      result.newswire = { status: count > 0 ? "OK" : "EMPTY_RESULT", rawCount: count, filteredCount: count, ...cut };
     } else if (warningMsgs.some(m => m.includes("globenewswire"))) {
       result.newswire = { status: "PROVIDER_ERROR", rawCount: 0, filteredCount: 0 };
     } else {
@@ -918,7 +952,8 @@ async function collectCompanyEvents(
   }
 
   const allDeduped = dedupeEventItems(items, warnings);
-  const deduped = (keepAll ? allDeduped : allDeduped.slice(0, safeMax)).map(enrichNewsItemForLlm);
+  const kept = keepAll ? allDeduped : allDeduped.slice(0, safeMax);
+  const deduped = kept.map(enrichNewsItemForLlm);
   const uniqueWarnings: Record<string, unknown>[] = [];
   const warningKeys = new Set<string>();
   for (const w of warnings) {
@@ -927,7 +962,7 @@ async function collectCompanyEvents(
     warningKeys.add(key);
     uniqueWarnings.push(w);
   }
-  return { items: deduped, sourcesUsed, warnings: uniqueWarnings, watermark, sourceDiagnostics, budgetStarvedSources: [...budgetStarved], disabledSources };
+  return { items: deduped, sourcesUsed, warnings: uniqueWarnings, watermark, sourceDiagnostics, budgetStarvedSources: [...budgetStarved], disabledSources, cutCounts: cutBySource(allDeduped, kept) };
 }
 // ─── Public event / news tools ─────────────────────────────────────────────────
 
@@ -973,9 +1008,10 @@ export async function getCompanyNews(
   // only mentions the company in passing should not displace one about it.
   const safeMax = clampInt(maxResults, 10, 1, 100);
   const out = await collectCompanyEvents(ticker, { maxResults: Math.min(100, safeMax * 3), lookbackDays, sources });
-  out.items = rankNewsItemsByRelevance(out.items).slice(0, safeMax);
+  const pool = out.items;
+  out.items = rankNewsItemsByRelevance(pool).slice(0, safeMax);
   const status = collectionStatus(out.items, out.sourcesUsed, out.warnings);
-  const sourceStatus = computeSourceStatus(out.sourcesUsed, out.warnings, out.items, sources, out.sourceDiagnostics, out.budgetStarvedSources, out.disabledSources);
+  const sourceStatus = computeSourceStatus(out.sourcesUsed, out.warnings, out.items, sources, out.sourceDiagnostics, out.budgetStarvedSources, out.disabledSources, cutBySource(pool, out.items, out.cutCounts));
   const coverage = buildCoverage(sourceStatus, null, { callerLimit: safeMax, returnedCount: out.items.length });
   // F15: the top-level field follows coverage.state, which includes the truncation rule (decisions 10 and 18).
   const sourceCoverage = _str(coverage.state);
@@ -1018,7 +1054,7 @@ export async function searchCompanyNews(
   const safeMax = clampInt(maxResults, 10, 1, 100);
   const matched = rankNewsItemsByRelevance(matchedAll).slice(0, safeMax);
   let status = collectionStatus(matched, out.sourcesUsed, out.warnings);
-  const sourceStatus = computeSourceStatus(out.sourcesUsed, out.warnings, matched, sources, out.sourceDiagnostics, out.budgetStarvedSources, out.disabledSources);
+  const sourceStatus = computeSourceStatus(out.sourcesUsed, out.warnings, matched, sources, out.sourceDiagnostics, out.budgetStarvedSources, out.disabledSources, cutBySource(matchedAll, matched, out.cutCounts));
   const coverage = buildCoverage(sourceStatus, null, { callerLimit: safeMax, returnedCount: matched.length });
   // The query ran over a capped pool: no match there is not "not found", and this tool has no cursor to retry the cut
   // items with, so it never advises RETRY_TRUNCATED_SOURCE (4.0.2, F92).
@@ -1217,7 +1253,7 @@ export async function getCompanyPressReleases(
       : "Resolved an approved, registry-reviewed company IR page source for this call."
     : "No resolved SEC EX-99 or approved IR-page evidence in this call; use for verification/context only.";
   const budgetStarvedSources = [...new Set([...(primary.budgetStarvedSources ?? []), ...(supplemental.budgetStarvedSources ?? [])])];
-  const sourceStatus = computeSourceStatus(sourcesUsed, uniqueWarnings, processedItems, requestedSelection, sourceDiagnostics, budgetStarvedSources, disabledSources);
+  const sourceStatus = computeSourceStatus(sourcesUsed, uniqueWarnings, processedItems, requestedSelection, sourceDiagnostics, budgetStarvedSources, disabledSources, { ...supplemental.cutCounts, ...primary.cutCounts });
   const sourceCoverage = computeSourceCoverage(sourceStatus);
   const coverage = buildCoverage(sourceStatus, payloadDecisionGrade ? "USE_OFFICIAL_EVIDENCE" : null);
   // An SEC outage keeps the status; the failure mode comes from the failed SEC row, so the empty result is not read as
@@ -1325,7 +1361,7 @@ export async function getPublicEventTimeline(
       : _str(a.timestamp).localeCompare(_str(b.timestamp)))
     .slice(0, clampInt(maxResults, 50, 1, 100));
   const status = collectionStatus(out.items, out.sourcesUsed, out.warnings);
-  const sourceStatus = computeSourceStatus(out.sourcesUsed, out.warnings, out.items, sources, out.sourceDiagnostics, out.budgetStarvedSources, out.disabledSources);
+  const sourceStatus = computeSourceStatus(out.sourcesUsed, out.warnings, out.items, sources, out.sourceDiagnostics, out.budgetStarvedSources, out.disabledSources, out.cutCounts);
   const coverage = buildCoverage(sourceStatus, null, { callerLimit: clampInt(maxResults, 50, 1, 100), returnedCount: timeline.length });
   // F15: the top-level field follows coverage.state, which includes the truncation rule (decisions 10 and 18).
   const sourceCoverage = _str(coverage.state);
@@ -1546,7 +1582,7 @@ export async function verifyCompanyEvent(
       });
     }
   }
-  const sourceStatus = computeSourceStatus(out.sourcesUsed, out.warnings, out.items, sources, out.sourceDiagnostics, out.budgetStarvedSources, out.disabledSources);
+  const sourceStatus = computeSourceStatus(out.sourcesUsed, out.warnings, out.items, sources, out.sourceDiagnostics, out.budgetStarvedSources, out.disabledSources, out.cutCounts);
   const sourceCoverage = computeSourceCoverage(sourceStatus);
   const coverage = buildCoverage(sourceStatus);
   const companyIrRequested = requestedSources !== null && normalizeSources(requestedSources, []).selected.includes("company_ir");

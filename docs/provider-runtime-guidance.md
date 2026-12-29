@@ -3190,6 +3190,23 @@ F-024, F-026, F-029). Both runtimes change alike.
 - **Tests:** 21 new parity cases in `scripts/parity/cases_audit_2251.py`.
 - **Rollback:** redeploy 2.25.0.
 
+## An Official Source That Was Read Is Not Empty (4.2.5)
+
+- **Why:** the live 4.2.1 test of 2026-12-29. NVDA's timeline said SEC was EMPTY_RESULT for a week that held an 8-K, AAPL's
+  UK filings were those of a dissolved "APPLE INC LTD", and MSFT's diluted EPS of 4.92 was compared with "$207 million".
+  Both runtimes change alike. Release type: patch. No enum value or warning code is added.
+- **News tools:** they keep the newest rows up to the caller's limit, and a SEC, newswire or company IR source whose items
+  were all older than the rows kept read EMPTY_RESULT. Its status and counts are now of what was collected. When items were
+  left out its `sourceStatus` row carries the fields Finnhub's row already carries (`acceptedCount`, `returnedCount`,
+  `truncatedCount`, `hasMoreAccepted`), so `coverage.truncatedSources` names it. Which rows are returned does not change. In
+  `search_company_news` only items that matched the query, or that the pool's own cap left out, are counted.
+- **`get_uk_company_filings` for a ticker not listed in London:** the issuer's full name must match, legal form included
+  ("plc" and "Public Limited Company" are one form); else COMPANY_NOT_MATCHED with the candidates. London tickers and names
+  the caller gives match as before.
+- **`reconcile_metric_sources`:** an amount in thousands, millions or billions is not read as a per-share figure.
+- **Tests:** `scripts/parity/cases_events_425.py`.
+- **Rollback:** redeploy 4.2.4.
+
 ## A Filing That Was Not Read Is Not a Finding (4.2.4)
 
 - **Why:** the live 4.2.1 test of 2026-12-29. While SEC was failing, `extract_customer_concentration` answered NOT_FOUND

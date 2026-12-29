@@ -3550,18 +3550,25 @@ def companies_house_filings(company_number: str, payload: dict) -> list[dict]:
     return out
 
 
-def _normalized_company_name(name: str) -> str:
+def _normalized_company_name(name: str, full_name: bool) -> str:
     s = re.sub(r"[^A-Z0-9 ]", " ", name.upper().replace("&", " AND "))
-    s = re.sub(r"\b(?:PUBLIC LIMITED COMPANY|PLC|LIMITED|LTD|HOLDINGS?|GROUP|THE)\b", " ", s)
+    if full_name:
+        # The full name keeps its legal form, in one spelling: "PLC" and "Public Limited Company" are the same form.
+        s = re.sub(r"\bTHE\b", " ", re.sub(r"\bLIMITED\b", "LTD", re.sub(r"\bPUBLIC LIMITED COMPANY\b", "PLC", s)))
+    else:
+        s = re.sub(r"\b(?:PUBLIC LIMITED COMPANY|PLC|LIMITED|LTD|HOLDINGS?|GROUP|THE)\b", " ", s)
     return re.sub(r"\s+", " ", s).strip()
 
 
-def pick_companies_house_match(issuer_name: str, payload: dict) -> dict | None:
-    """The search result that names the issuer, preferring active companies; None when none does."""
+def pick_companies_house_match(issuer_name: str, payload: dict, full_name: bool = False) -> dict | None:
+    """The search result that names the issuer, preferring active companies; None when none does.
+
+    With `full_name` the legal form must match too: "Apple Inc." is not the dissolved "APPLE INC LTD" (4.2.5).
+    """
     items = payload.get("items") if isinstance(payload.get("items"), list) else []
-    wanted = _normalized_company_name(issuer_name)
+    wanted = _normalized_company_name(issuer_name, full_name)
     if not wanted:
         return None
-    exact = [i for i in items if _normalized_company_name(str(i.get("title") if i.get("title") is not None else "")) == wanted]
+    exact = [i for i in items if _normalized_company_name(str(i.get("title") if i.get("title") is not None else ""), full_name) == wanted]
     active = next((i for i in exact if str(i.get("company_status") or "") == "active"), None)
     return active or (exact[0] if exact else None)
