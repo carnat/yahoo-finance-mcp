@@ -238,6 +238,40 @@ export function historicalRangeError(period: string, interval: string): string |
   return null;
 }
 
+/** Whether a weekly, five-day, monthly or quarterly bar starting on `start` covers `day` (exchange-local dates). */
+function barCovers(interval: string, start: string, day: string): boolean {
+  const mondayOf = (d: string): number => {
+    const t = Date.parse(`${d}T00:00:00Z`) / 86_400_000;
+    return t - ((t + 3) % 7);  // 1970-01-01 was a Thursday
+  };
+  if (interval === "1wk") return mondayOf(start) === mondayOf(day);
+  if (interval === "5d") return Date.parse(`${day}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`) < 5 * 86_400_000;
+  const month = (d: string): number => Number(d.slice(0, 4)) * 12 + Number(d.slice(5, 7)) - 1;
+  if (interval === "1mo") return month(start) === month(day);
+  return interval === "3mo" && Math.floor(month(start) / 3) === Math.floor(month(day) / 3);
+}
+
+/**
+ * Yahoo ends a weekly or monthly series with today's session as a row of its own after the period's bar. That row is part
+ * of the period, not another one: it is merged into the bar, as yfinance does for the Python server (4.2.6; MSFT's
+ * 3-month monthly read showed December twice).
+ */
+export function mergeLiveRow<T extends { date: string; tradingDate: string | null; open: number | null; high: number | null; low: number | null; close: number | null; volume: number | null; adjClose: number | null }>(rows: T[], interval: string): T[] {
+  const live = rows[rows.length - 1];
+  const bar = rows[rows.length - 2];
+  if (!bar?.tradingDate || !live.tradingDate || bar.date === live.date || !barCovers(interval, bar.tradingDate, live.tradingDate)) return rows;
+  const both = (a: number | null, b: number | null, pick: (x: number, y: number) => number): number | null => (a == null ? b : b == null ? a : pick(a, b));
+  return [...rows.slice(0, -2), {
+    ...bar,
+    open: bar.open ?? live.open,
+    high: both(bar.high, live.high, Math.max),
+    low: both(bar.low, live.low, Math.min),
+    close: live.close ?? bar.close,
+    volume: both(bar.volume, live.volume, (x, y) => x + y),
+    adjClose: live.close == null ? bar.adjClose : live.adjClose ?? live.close,
+  }];
+}
+
 export async function getHistoricalPrices(
   ticker: string,
   period: string,
@@ -275,7 +309,7 @@ export async function getHistoricalPrices(
   const exchangeTimezone = typeof meta.exchangeTimezoneName === "string" ? meta.exchangeTimezoneName : "UTC";
 
   return JSON.stringify(
-    timestamps.map((t, i) => {
+    mergeLiveRow(timestamps.map((t, i) => {
       const hasUsableClose =
         dailyBarNumber(adjclose[i]) != null || dailyBarNumber(quote.close?.[i]) != null;
       const isFinal = interval === "1d"
@@ -297,7 +331,7 @@ export async function getHistoricalPrices(
           }
           : {}),
       };
-    })
+    }), interval)
   );
 }
 

@@ -1642,6 +1642,9 @@ const REVENUE_TERM_RE = /\b(?:distributors?|customers?|revenues?|variable consid
 // instrument the bridge already reads.
 const INSTRUMENT_TERM_RE = /\b(?:warrants?|convertible (?:senior )?notes?|conversion (?:rate|price)|exercise price|debentures?)\b/i;
 const AWARD_OR_NOTE_RE = /\b(?:restricted stock|RSUs?|PSUs?|awards?|stock options?|employees?|compensation|ESPP|dividend reinvestment|convertible|notes|debentures?|warrants?)\b/i;
+// How a holder values its investments ("The fair values of convertible preferred stocks, simple agreement for future equity,
+// mutual funds and ... equity investments are determined by ..."): the filer's assets, not claims on its shares (4.2.6, TSM).
+const INVESTMENT_VALUATION_RE = /\bfair values? of\b[^.]*\binvestments?\b[^.]*\b(?:determined|measured|estimated|valued)\b/i;
 const PRESENT_OR_FUTURE_RE = /\b(?:is|are|may|will|would|can|could|remain|remains)\b/i;
 const EQUITY_TERM_RE = /\b(?:shares?|stock|equity|securities purchase agreement|purchase agreement|investors?|stockholders?|shareholders?)\b/i;
 const EXTINGUISHED_RE = /\bwere (?:all )?converted\b|\bno shares of\b[^.]{0,120}\b(?:are|were|remain)\b[^.]{0,30}\boutstanding\b|\b(?:was|were) redeemed in full\b|\b(?:expired|terminated) (?:unexercised|without)\b/i;
@@ -1669,6 +1672,7 @@ export function shareClaimSignals(matches: TextMatch[]): Record<string, unknown>
       if (!kind || seen.has(`${kind}|${sentence}`)) return;
       if (kind === "PRICE_PROTECTION" && REVENUE_TERM_RE.test(sentence)) return;
       if (kind === "ANTI_DILUTION_RIGHT" && INSTRUMENT_TERM_RE.test(sentence)) return;
+      if ((kind === "SAFE" || kind === "CONVERTIBLE_PREFERRED") && INVESTMENT_VALUATION_RE.test(sentence)) return;
       // Awards, notes and dividends settled in shares belong elsewhere; a claim is present or future, not past.
       if ((kind === "SHARE_SETTLED_OBLIGATION" || kind === "EXCHANGEABLE_INTERESTS" || kind === "SHARE_ISSUANCE_COMMITMENT") && (AWARD_OR_NOTE_RE.test(sentence) || !PRESENT_OR_FUTURE_RE.test(sentence))) return;
       // A contingent value right is a share claim only when the sentence says it can be paid in shares.

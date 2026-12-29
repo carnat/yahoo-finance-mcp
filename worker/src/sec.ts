@@ -1177,7 +1177,7 @@ async function getFilingDataUnchecked(
     }
     return unavailableStructuredFact(
       "NO_FACT_FOR_ACCESSION",
-      `SEC companyconcept has no ${candidateNames.join(" / ")} fact in accession ${pinnedAccession} (${filingType}).`,
+      `SEC companyconcept has no ${candidateNames.join(" / ")} fact in accession ${pinnedAccession} (${filingType})${otherCurrencyNote(taxonomies, candidateNames)}.`,
       concept,
       pinnedAccession,
     );
@@ -1197,7 +1197,7 @@ async function getFilingDataUnchecked(
       }
       return unavailableStructuredFact(
         "NO_COMPANYCONCEPT_FACT_FOR_FORM",
-        `SEC companyconcept has no ${concept} facts for filing type ${filingType}.`,
+        `SEC companyconcept has no ${concept} facts for filing type ${filingType}${otherCurrencyNote(taxonomies, candidateNames)}.`,
         concept,
       );
     }
@@ -1366,6 +1366,16 @@ function nearSpecsFromOptions(values: unknown[] | undefined): NearSpec[] {
 }
 
 /** The latest filings of a form for a multi-filing search, newest first. */
+/**
+ * The currencies a filer tags these us-gaap concepts in when none is USD (ASML: EUR), as a clause for the "no facts"
+ * message; empty when a USD fact exists or the concepts are not tagged at all (4.2.6).
+ */
+function otherCurrencyNote(taxonomies: Record<string, unknown>, concepts: string[]): string {
+  const gaap = (taxonomies["us-gaap"] ?? {}) as Record<string, { units?: Record<string, unknown> } | undefined>;
+  const units = [...new Set(concepts.flatMap((c) => Object.keys(gaap[c]?.units ?? {})))].filter((u) => /^[A-Z]{3}$/.test(u)).sort();
+  return units.length === 0 || units.includes("USD") ? "" : ` in USD, the only currency this action reads; it is tagged in ${units.join(", ")}, which reconcile_metric_sources reads`;
+}
+
 async function resolveSecFilingsForSearch(
   ticker: string,
   first: ResolvedSecFiling,
