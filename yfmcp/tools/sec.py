@@ -1895,6 +1895,11 @@ async def _sft_select_filings(
                                 message=unavailable)
         return empty_result(status="TICKER_NOT_FOUND", code="TICKER_NOT_FOUND", confidence="TICKER_NOT_FOUND",
                             message=f"Could not resolve EDGAR submissions for ticker '{ticker}'")
+    # The filing asked for is listed but SEC names no readable primary document for it: that is said, as the Worker's
+    # resolveSecFiling does; it is neither "no such filing" nor an older filing's text (4.2.4).
+    _, unreadable = await _resolve_sec_filing(ticker, filing_type, accession_number)
+    if unreadable and unreadable.get("status") == "FILING_TEXT_NOT_AVAILABLE":
+        return empty_result(**{**unreadable, "confidence": unreadable["code"]})
     recent = subs.get("filings", {}).get("recent", {})
     forms = [str(f) for f in recent.get("form", [])]
     accessions = recent.get("accessionNumber", [])

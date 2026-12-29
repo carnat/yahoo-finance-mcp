@@ -3206,6 +3206,8 @@ F-024, F-026, F-029). Both runtimes change alike.
   A failed lookup is a retryable PROVIDER_ERROR, an unknown ticker TICKER_NOT_FOUND, a missing form
   FILING_NOT_FOUND_TRY_OTHER_TYPE; until 4.2.3 they read "Invalid SEC URL". A 10-K request for a company that files a
   20-F reads the 20-F and says so with AUTO_20F_FALLBACK, as the other filing tools do.
+- **`search_sec_filing_text` in Python:** FILING_TEXT_NOT_AVAILABLE when SEC lists the filing asked for without a readable
+  primary document, as the Worker answers. It read "no such filing", or an older filing's text.
 - **Tests:** `scripts/parity/cases_failed_reads_424.py`.
 - **Rollback:** redeploy 4.2.3.
 

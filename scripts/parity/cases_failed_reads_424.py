@@ -125,3 +125,23 @@ for _tool, _short, _extra in (("get_sec_filing_section", "section", _SECTION), (
               {"ok": True, "status": "OK", "warnings": ["AUTO_20F_FALLBACK"]}, ("FR424-2",)),
         _case(f"{_short}.the_latest_10k", _tool, {"ticker": "ZFR", **_extra}, _READ, _found, {"ok": True, "status": "OK", "warnings": []}, ("FR424-2",)),
     ]
+
+# SEC lists the filing without a primary document: its text is not available, and an older filing is not read instead.
+def _listed(*filings: tuple[str, str]) -> dict:
+    n = len(filings)
+    recent = {"form": ["10-K"] * n, "accessionNumber": [f"{_CIK:010d}-2{6 - i}-000001" for i in range(n)], "filingDate": [d for d, _doc in filings],
+              "reportDate": [f"202{5 - i}-12-31" for i in range(n)], "primaryDocument": [doc for _d, doc in filings],
+              "acceptanceDateTime": [f"{d}T21:05:00.000Z" for d, _doc in filings], "items": [""] * n, "isInlineXBRL": [1] * n}
+    return {f"https://data.sec.gov/submissions/CIK{_CIK:010d}.json": {"json": {"cik": str(_CIK), "filings": {"recent": recent}}}}
+
+
+def _unlisted_document_view(v: dict) -> dict:
+    d = _data(v)
+    return {"status": d["status"], "code": d["code"], "accessionNumber": d["accessionNumber"], "matchCount": d["matchCount"], "warnings": [w["code"] for w in d["warnings"]]}
+
+
+for _name, _filings in (("only_filing", (("2026-02-20", ""),)), ("latest_filing", (("2026-02-20", ""), ("2025-02-20", "doc.htm")))):
+    CASES.append(_case(f"text_search_{_name}_without_a_document", "search_sec_filing_text", {"ticker": "ZFR", "search_terms": ["demand"]},
+                       {**_TICKERS, **_FACTS, **_listed(*_filings), _URL: {"body": _TEXT}}, _unlisted_document_view,
+                       {"status": "FILING_TEXT_NOT_AVAILABLE", "code": "FILING_TEXT_NOT_AVAILABLE", "accessionNumber": f"{_CIK:010d}-26-000001",
+                        "matchCount": 0, "warnings": ["PRIMARY_DOCUMENT_MISSING"]}))
