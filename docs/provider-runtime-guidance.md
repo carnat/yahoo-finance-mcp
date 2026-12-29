@@ -2794,7 +2794,9 @@ F-024, F-026, F-029). Both runtimes change alike.
   tool arguments, tickers, accession numbers, `raw_text`, provider content, IP or geo fields. `action` and `domain`
   come only from the server's own registry, never from caller strings.
 - **Export:** `scripts/export_telemetry.py`, run daily at 02:17 UTC by `.github/workflows/telemetry-export.yml`
-  and on manual dispatch. It uploads an aggregates-only JSON artifact, kept 90 days. It needs the GitHub secret
+  and on manual dispatch. It uploads an aggregates-only JSON artifact, kept 90 days and encrypted with the GitHub
+  secret `TELEMETRY_ARTIFACT_KEY` (`scripts/encrypt_reports.sh`, which also shows how to open one). Without
+  that secret nothing is uploaded. It needs the GitHub secret
   `CLOUDFLARE_TELEMETRY_TOKEN` (Account Analytics: Read and Workers Observability: Write) and the existing
   `CLOUDFLARE_ACCOUNT_ID`. When a secret is absent, the workflow skips with a notice.
 - **Manual query:** `python scripts/export_telemetry.py --end <ISO time>`.

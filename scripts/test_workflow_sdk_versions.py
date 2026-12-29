@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -27,6 +30,43 @@ ACTION_USE_PATTERN = re.compile(
 ANY_USE_PATTERN = re.compile(r"^\s*-?\s*uses:\s*(\S+)", re.MULTILINE)
 PINNED_REF_PATTERN = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 NODE_VERSION_PATTERN = re.compile(r'^\s*node-version:\s*"?(\d+)(?:\.\d+)?(?:\.x)?"?\s*$', re.MULTILINE)
+
+
+class TestTelemetryStaysPrivate(unittest.TestCase):
+    """Usage reports leave a workflow only as encrypted files."""
+
+    WORKFLOWS = ("telemetry-export.yml", "telemetry-compare.yml")
+
+    def test_only_encrypted_reports_are_uploaded(self) -> None:
+        for name in self.WORKFLOWS:
+            with self.subTest(workflow=name):
+                text = (WORKFLOWS_DIR / name).read_text(encoding="utf-8")
+                uploads = re.findall(r"(?m)^          path: (\S+)$", text)
+                self.assertEqual(len(uploads), 1)
+                self.assertTrue(uploads[0].endswith(".enc"), uploads[0])
+                self.assertIn("scripts/encrypt_reports.sh", text)
+                self.assertNotRegex(text, r"\bcat telemetry")
+
+    def test_encrypt_reports_round_trip_and_no_key(self) -> None:
+        script = ROOT / "scripts" / "encrypt_reports.sh"
+        env = {k: v for k, v in os.environ.items() if k != "TELEMETRY_ARTIFACT_KEY"}
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report.json"
+            report.write_text('{"requests": 7}', encoding="utf-8")
+            subprocess.run([str(script), str(report)], check=True, env=env, capture_output=True)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["report.json"])
+
+            keyed = {**env, "TELEMETRY_ARTIFACT_KEY": "a test passphrase"}
+            subprocess.run([str(script), str(report)], check=True, env=keyed, capture_output=True)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["report.json.enc"])
+            sealed = Path(tmp) / "report.json.enc"
+            self.assertNotIn(b"requests", sealed.read_bytes())
+            opened = subprocess.run(
+                ["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "600000",
+                 "-pass", "env:TELEMETRY_ARTIFACT_KEY", "-in", str(sealed)],
+                check=True, env=keyed, capture_output=True,
+            )
+            self.assertEqual(opened.stdout, b'{"requests": 7}')
 
 
 class TestWorkflowSdkVersions(unittest.TestCase):

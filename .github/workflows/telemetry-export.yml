@@ -3,7 +3,8 @@ name: Telemetry export
 # Daily export of the Worker's privacy-minimised telemetry (2.11.1, R4 Q10):
 # aggregates only, from Workers Analytics Engine and Workers Logs (3-day
 # retention on Free, hence daily). Skips with a notice until the
-# CLOUDFLARE_TELEMETRY_TOKEN secret exists.
+# CLOUDFLARE_TELEMETRY_TOKEN secret exists. The export is uploaded encrypted with
+# the TELEMETRY_ARTIFACT_KEY secret, and not at all without it.
 
 on:
   schedule:
@@ -49,11 +50,18 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_TELEMETRY_TOKEN: ${{ secrets.CLOUDFLARE_TELEMETRY_TOKEN }}
 
+      # Usage reports are for the owner only, so only encrypted files are uploaded.
+      - name: Encrypt the export
+        if: steps.secrets.outputs.present == 'true'
+        run: scripts/encrypt_reports.sh telemetry/*.json
+        env:
+          TELEMETRY_ARTIFACT_KEY: ${{ secrets.TELEMETRY_ARTIFACT_KEY }}
+
       - name: Upload telemetry artifact
         if: always() && steps.secrets.outputs.present == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: telemetry-${{ github.run_id }}
-          path: telemetry/*.json
+          path: telemetry/*.json.enc
           retention-days: 90
-          if-no-files-found: warn
+          if-no-files-found: ignore

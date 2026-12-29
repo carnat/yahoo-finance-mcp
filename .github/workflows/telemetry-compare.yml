@@ -3,7 +3,7 @@ name: Telemetry comparison
 # Phase 4 exit check (D10): compares a telemetry window with the pre-Phase 4
 # baseline, synthetic header-transport traffic excluded
 # (scripts/compare_telemetry_windows.py). Manual only. The report holds
-# aggregates per action group and is printed to the job summary.
+# aggregates per action group and is uploaded encrypted (TELEMETRY_ARTIFACT_KEY).
 
 on:
   workflow_dispatch:
@@ -62,21 +62,21 @@ jobs:
           python scripts/compare_telemetry_windows.py "${args[@]}"
           code=$?
           set -e
-          {
-            echo "## Telemetry comparison (exit $code)"
-            echo
-            echo '```json'
-            if [ -f telemetry-compare.json ]; then cat telemetry-compare.json; fi
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          if [ -f telemetry-compare.json ]; then cat telemetry-compare.json; fi
+          # The report itself is uploaded encrypted; the log and summary get the exit code only.
+          echo "## Telemetry comparison (exit $code)" >> "$GITHUB_STEP_SUMMARY"
           exit $code
+
+      - name: Encrypt the report
+        if: always()
+        run: scripts/encrypt_reports.sh telemetry-compare.json
+        env:
+          TELEMETRY_ARTIFACT_KEY: ${{ secrets.TELEMETRY_ARTIFACT_KEY }}
 
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: telemetry-compare-${{ github.run_id }}
-          path: telemetry-compare.json
+          path: telemetry-compare.json.enc
           retention-days: 90
-          if-no-files-found: warn
+          if-no-files-found: ignore
