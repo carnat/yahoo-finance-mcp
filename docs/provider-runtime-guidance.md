@@ -3250,6 +3250,21 @@ F-024, F-026, F-029). Both runtimes change alike.
   limiter), the `USAGE` counter, the owner switch, the path switch and preview expiry.
 - **Rollback:** delete the `[[ratelimits]]` blocks (limits off), set `PREVIEW_MAX_AGE_HOURS` high, or redeploy 4.1.0.
 
+## App Registration Limits
+
+- **Why:** tighter defaults for app registration (`/oauth/register`) before sign-in is set up. Worker only; nothing
+  changes while sign-in is off.
+- **Change:**
+  - `SIGNIN_LIMITER` counts per network: an IPv4 address, or an IPv6 /64 (`clientNetwork`, `worker/src/rate-limit.ts`);
+  - a registration may name only https redirect hosts on `OAUTH_REDIRECT_HOSTS` (default `claude.ai claude.com
+    chatgpt.com`) and addresses on the person's own computer; others get 400 `invalid_redirect_uri`. To connect
+    another web app, set the variable to the full list, that app's host included;
+  - a registration over 16 KB gets 413;
+  - `OAUTH_CLIENT_REGISTRATION = "off"` refuses new apps with 403. Set it once every app is connected: apps already
+    registered keep working and renew as before.
+- **Tests:** `scripts/test_worker_oauth.py`, which CI now runs.
+- **Rollback:** set `OAUTH_REDIRECT_HOSTS`, or revert.
+
 ## Sign-In For Each Person (4.1.0)
 
 - **Why:** the owner token is shared and travels in the address (`/mcp/<token>`), where logs kept it (SEC-001, 4.0.4).
