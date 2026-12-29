@@ -76,10 +76,14 @@ export function guidanceTargetPeriod(context: string, anchor: number = context.l
   }
   for (const m of context.matchAll(/\b(?:full[- ]year|fiscal(?: year)?|FY)\s*'?(20\d\d|\d\d)\b/gi)) add(m, year4(m[1]), null, null);
   for (const m of context.matchAll(/\b(20\d\d)\s+(?:full[- ]year|annual)\b/gi)) add(m, year4(m[1]), null, null);
-  for (const m of context.matchAll(/\b(first|second|third|fourth) quarter(?: of)?(?: fiscal)?(?: year)?\s*(20\d\d)?/gi)) {
-    add(m, year4(m[2]), ORDINAL[m[1].toLowerCase()], null);
+  // A quarter carries its own year, two digits after "FY", "fiscal" or an apostrophe included: "fourth quarter FY27", "Q1 FY27",
+  // "Q3'27". Without it CRM's Q4 and QCOM's Q1 guidance were labelled with the nearest full year, FY2027 (4.2.2).
+  for (const m of context.matchAll(/\b(first|second|third|fourth)[- ]quarter(?: of)?(?:(?: fiscal)?(?: year)?\s*(?:FY\s*)?(20\d\d)|(?: fiscal(?: year)?\s*'?|\s*FY\s*'?|\s*')(\d\d)\b|(?: fiscal)?(?: year)?\s*)/gi)) {
+    add(m, year4(m[2] ?? m[3]), ORDINAL[m[1].toLowerCase()], null);
   }
-  for (const m of context.matchAll(/\bQ([1-4])\s*(?:of\s+)?(?:FY)?\s*'?(20\d\d)?\b/g)) add(m, year4(m[2]), Number(m[1]), null);
+  for (const m of context.matchAll(/\bQ([1-4])(?:\s*(?:of\s+)?(?:FY|fiscal(?: year)?)?\s*'?(20\d\d)|\s*(?:of\s+)?(?:(?:FY|fiscal(?: year)?)\s*'?|')(\d\d)|\s*(?:of\s+)?(?:FY)?\s*'?)\b/g)) {
+    add(m, year4(m[2] ?? m[3]), Number(m[1]), null);
+  }
   for (const m of context.matchAll(/\b(first|second)[- ]half(?: of)?(?: fiscal)?(?: year)?\s*'?(20\d\d)?\b/gi)) {
     add(m, year4(m[2]), null, ORDINAL[m[1].toLowerCase()]);
   }

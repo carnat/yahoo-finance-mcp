@@ -3190,6 +3190,26 @@ F-024, F-026, F-029). Both runtimes change alike.
 - **Tests:** 21 new parity cases in `scripts/parity/cases_audit_2251.py`.
 - **Rollback:** redeploy 2.25.0.
 
+## Guidance Wording and Target Periods (4.2.2)
+
+- **Why:** the live 4.2.1 test of 2026-12-29. `extract_guidance` answered NOT_DISCLOSED for four companies whose release
+  states revenue guidance, read two values of one sentence as a range, and labelled quarter guidance as full-year
+  guidance. Both runtimes change alike. Release type: patch. No field, enum value or warning code is added.
+- **Prose guidance now read:** "expects / forecasting / anticipates ... revenue ..." as a range, as a midpoint plus or
+  minus a tolerance, or as one approximate value (`POINT_ESTIMATE`, low equal to high); a sentence or bullet that opens
+  "... revenue guidance of approximately $X"; and "gross margin is expected to be approximately N%". Between the verb and
+  "revenue" only period and total words are allowed (quarter, fiscal year, total, net), so segment revenue, cost of
+  revenue and revenue growth are still not read as the company's revenue.
+- **"A and B, respectively":** one entry per basis when the sentence names GAAP and non-GAAP, each with the shared
+  tolerance ("74.9% and 75.0%, respectively, plus or minus 50 basis points" is GAAP 74.4 to 75.4 and non-GAAP 74.5 to
+  75.5). Until 4.2.1 it was one range of 74.9 to 75.0. Two values for anything else, such as two quarters, are not read.
+- **Target period:** a quarter takes a two-digit fiscal year after "FY", "fiscal" or an apostrophe ("fourth quarter
+  FY27", "Q1 FY27", "Q3'27") and a hyphen ("fourth-quarter 2026"). Until 4.2.1 the nearest full year won, so a
+  quarter's range was labelled FY2027.
+- **Tests:** `scripts/parity/cases_guidance_422.py`, with the wording of the AMD, META, INTC, AVGO, NVDA, CRM and QCOM
+  releases.
+- **Rollback:** redeploy 4.2.1.
+
 ## Upstream and yfinance Reconciliation (4.2.1)
 
 - **Why:** the 2026-12-23 sync against the upstream fork and yfinance 1.8.0/1.9.0 (`docs/upstream-sync.md`). Both

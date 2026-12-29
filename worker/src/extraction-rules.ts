@@ -216,6 +216,28 @@ const TABLE_EPS_PM_RE = new RegExp(`\\b(?:(?:adjusted|non-GAAP|GAAP)\\s+)?(?:dil
 const APPROX = "(?:approximately|about|~)\\s*";
 const TABLE_GROSS_MARGIN_POINT_RE = new RegExp(`\\b(?:(?:adjusted|non-GAAP|GAAP)\\s+)?gross margins?${TABLE_FOOTNOTE}${ROW_LEAD}${APPROX}([0-9]{1,2}(?:\\.[0-9]+)?)\\s*%`, "i");
 const TABLE_HEADING_RE = /\b(?:guidance|outlook)\b/gi;
+// Prose guidance the patterns above miss (4.2.2): "AMD expects revenue to be approximately $17 billion, plus or minus 3%",
+// "We expect fourth quarter 2026 total revenue to be in the range of $73-76 billion" (META), "Forecasting fourth-quarter 2026
+// revenue of $15.0 billion to $16.0 billion" (INTC), "First quarter revenue guidance of approximately $38.7 billion" (AVGO).
+// Only period and total words may stand before "revenue", so a segment's or a cost line's figure is never the company's;
+// "revenue guidance of" must open its sentence or bullet, so "above our revenue guidance of approximately $10 billion" is not guidance.
+const COMPANY_WORD = "(?:its|our|the|net|total|consolidated|GAAP|non-GAAP|first|second|third|fourth|fiscal|full|quarter|year|half|of|for|Q[1-4]|FY\\s?(?:20)?\\d{2}|20\\d{2})";
+const EXPECT_REVENUE = `\\b(?:expect(?:s|ing)?|forecast(?:s|ing)?|anticipat(?:es?|ing))\\s+(?:${COMPANY_WORD}[\\s-]+){0,10}revenues?\\b(?:\\s+(?:to|be|of|at|is|between|in|the|range|from))*\\s*`;
+const GUIDED_REVENUE = `(?:^|[.;:!?\\u2022\\u25cf\\u25aa\\u25e6\\n])\\s*(?:${COMPANY_WORD}[\\s-]+){0,10}revenues?\\s+(?:guidance|outlook|forecast)\\s+(?:of|is|at)\\s+`;
+const EXPECT_REVENUE_RE = new RegExp(`${EXPECT_REVENUE}\\$\\s*${AMOUNT}${RANGE_SEP}\\$?\\s*${AMOUNT}`, "i");
+const EXPECT_REVENUE_PM_RE = new RegExp(`${EXPECT_REVENUE}(?:${APPROX})?\\$\\s*${PM_NUMBER}${PM_UNIT}${PM_TOLERANCE}`, "i");
+// One approximate value, read when neither a range nor a tolerance follows it (POINT_CONTINUES_RE).
+const EXPECT_REVENUE_POINT_RE = new RegExp(`${EXPECT_REVENUE}${APPROX}\\$\\s*${AMOUNT}`, "i");
+const GUIDED_REVENUE_POINT_RE = new RegExp(`${GUIDED_REVENUE}${APPROX}\\$\\s*${AMOUNT}`, "i");
+const METRIC_FIRST_GROSS_MARGIN_POINT_RE = new RegExp(`\\bgross margins?\\b[^.$%]{0,120}?${FORWARD_VERB}\\s+${APPROX}([0-9]{1,2}(?:\\.[0-9]+)?)\\s*%`, "i");
+const POINT_CONTINUES_RE = new RegExp(`^\\s*,?\\s*(?:to|and|-|\\u2013|\\u2014|${PLUS_MINUS})\\s*\\$?\\s*[0-9]`, "i");
+// "GAAP and non-GAAP gross margins are expected to be 74.9% and 75.0%, respectively, plus or minus 50 basis points" (NVDA):
+// two values, one per basis, not a range (4.2.2). Two values for anything else (two quarters) are not read.
+const RESPECTIVELY_RE = /^\s*,?\s*respectively\b/i;
+const BASIS_PAIR_RE = /\b(non-?\s?GAAP|GAAP) and (non-?\s?GAAP|GAAP)\b/i;
+const PAIR_POINTS_RE = new RegExp(`^\\s*,?\\s*${PLUS_MINUS}\\s*([0-9]+(?:\\.[0-9]+)?)\\s*(basis points?|bps|percentage points?|%)`, "i");
+const PAIR_AMOUNT_RE = new RegExp(`^${PM_TOLERANCE}`, "i");
+const PAIR_VALUE_RE = /^([0-9][0-9,]*(?:\.[0-9]+)?)(?:\s*([a-z]+))?/i;
 
 // An outlook table's scale and columns (2.5.20, SNDK: "Business Outlook ... (in millions, except per share
 // amounts) GAAP Non-GAAP (1) Revenue $10,300 - $10,800 $10,300 - $10,800 Gross Margin 83.0% - 84.9% 83.0% -
@@ -328,7 +350,7 @@ export type RangeMatch = {
   basis: RangeBasis;
   // RANGE: "$X to $Y"; MIDPOINT_PLUS_MINUS: "$X +/- 5%", bounds computed exactly;
   // OUTLOOK_ROW: a release-table row or outlook bullet under a guidance heading;
-  // POINT_ESTIMATE: an outlook row stated as one approximate value ("Approximately 85.95%"), low equal to high.
+  // POINT_ESTIMATE: one approximate value ("Approximately 85.95%", "approximately $38.7 billion"), low equal to high.
   statedAs: "RANGE" | "MIDPOINT_PLUS_MINUS" | "OUTLOOK_ROW" | "POINT_ESTIMATE";
   // The same metric stated on another basis ("GAAP ... ; non-GAAP ..."), one per basis.
   alternates: Omit<NonNullable<RangeMatch>, "alternates">[];
@@ -347,14 +369,45 @@ function clauseBasis(clause: string): RangeBasis {
  * ... Guidance ... • Revenue: $3.4B - $3.8B" is not a non-GAAP range (2.5.21).
  */
 function rangeBasis(text: string, at: number, len: number, anchor: number = at): RangeBasis {
+  const tail = CLAUSE_TAIL_RE.exec(text.slice(at + len))?.[0] ?? "";
+  return clauseBasis(`${clauseBefore(text, anchor)}${text.slice(anchor, at + len)}${tail}`);
+}
+
+/** The clause up to a range's first amount: the 200 characters before it, from the last clause break. */
+function clauseBefore(text: string, anchor: number): string {
   const before = text.slice(Math.max(0, anchor - 200), anchor);
   let start = 0;
   for (const m of before.matchAll(CLAUSE_START_RE)) start = (m.index ?? 0) + m[0].length;
-  const tail = CLAUSE_TAIL_RE.exec(text.slice(at + len))?.[0] ?? "";
-  return clauseBasis(`${before.slice(start)}${text.slice(anchor, at + len)}${tail}`);
+  return before.slice(start);
 }
 
-type Pattern = { re: RegExp; kind: "range" | "pm_amount" | "pm_points" | "table" | "table_pm" | "table_point" };
+/** "A and B, respectively" as one entry per basis, each with the shared tolerance; [] when the two values are not two bases. */
+function basisPair(text: string, m: RegExpMatchArray, firstAt: number): Omit<NonNullable<RangeMatch>, "alternates">[] {
+  const end = (m.index ?? 0) + m[0].length;
+  const pair = BASIS_PAIR_RE.exec(clauseBefore(text, firstAt));
+  if (!pair || columnBasis(pair[1]) === columnBasis(pair[2])) return [];
+  const word = RESPECTIVELY_RE.exec(text.slice(end))?.[0] ?? "";
+  const rest = text.slice(end + word.length);
+  const points = /%\s*$/.test(m[0]) ? PAIR_POINTS_RE.exec(rest) : null;
+  const amount = /%\s*$/.test(m[0]) ? null : PAIR_AMOUNT_RE.exec(rest);
+  const out: Omit<NonNullable<RangeMatch>, "alternates">[] = [];
+  for (const i of [1, 2]) {
+    const v = PAIR_VALUE_RE.exec(m[i].trim());
+    if (!v) return [];
+    const value = v[2] ? `${v[1]} ${v[2]}` : v[1];
+    const bounds = points ? pointBounds(v[1], points[1], points[2]) : amount ? pmBounds(v[1], v[2], amount[1], amount[2], amount[3]) : null;
+    out.push({
+      excerpt: `${m[0]}${word}${bounds ? (points ?? amount)![0] : ""}`,
+      low: bounds?.low ?? value,
+      high: bounds?.high ?? value,
+      basis: columnBasis(pair[i]),
+      statedAs: bounds ? "MIDPOINT_PLUS_MINUS" : "POINT_ESTIMATE",
+    });
+  }
+  return out;
+}
+
+type Pattern = { re: RegExp; kind: "range" | "pm_amount" | "pm_points" | "point" | "table" | "table_pm" | "table_point" };
 
 /**
  * Guidance ranges stated in release text; low and high are the number text as
@@ -375,10 +428,19 @@ export function guidanceRanges(text: string, periodOf: ((at: number, len: number
         if (tableRow && !underGuidanceHeading(text, at)) continue;
         const bounds = kind === "pm_amount" || kind === "table_pm" ? pmBounds(m[1], m[2], m[3], m[4], m[5])
           : kind === "pm_points" ? pointBounds(m[1], m[2], m[3])
-          : kind === "table_point" ? { low: m[1], high: m[1] }
+          : kind === "table_point" || kind === "point" ? { low: m[1], high: m[1] }
           : { low: m[1], high: m[2] };
         if (!bounds) continue;
         const firstAt = m.indices?.[1]?.[0] ?? at;
+        const after = text.slice(at + m[0].length);
+        if (kind === "point" && POINT_CONTINUES_RE.test(after)) continue;
+        if (kind === "range" && RESPECTIVELY_RE.test(after)) {
+          for (const entry of basisPair(text, m, firstAt)) {
+            found.push(entry);
+            periods.push(periodOf ? periodOf(at, m[0].length) : null);
+          }
+          continue;
+        }
         // An unscaled amount takes the outlook table's stated scale: "$10,300 - $10,800" (in millions).
         const scaleWord = money && !/[a-z]\s*$/i.test(bounds.low) && !/[a-z]\s*$/i.test(bounds.high)
           ? outlookStatement(text, firstAt, OUTLOOK_SCALE_RE)?.[1].toLowerCase().replace(/s$/, "") ?? null : null;
@@ -387,7 +449,7 @@ export function guidanceRanges(text: string, periodOf: ((at: number, len: number
         const columns = outlookStatement(text, firstAt, OUTLOOK_COLUMNS_RE);
         const twoColumns = columns && columnBasis(columns[1]) !== columnBasis(columns[2]) ? [columnBasis(columns[1]), columnBasis(columns[2])] : null;
         const column = twoColumns && /\bN\/A\s*\$?\s*$/i.test(text.slice(Math.max(0, firstAt - 12), firstAt)) ? 1 : 0;
-        const statedAs: NonNullable<RangeMatch>["statedAs"] = kind === "table" ? "OUTLOOK_ROW" : kind === "range" ? "RANGE" : kind === "table_point" ? "POINT_ESTIMATE" : "MIDPOINT_PLUS_MINUS";
+        const statedAs: NonNullable<RangeMatch>["statedAs"] = kind === "table" ? "OUTLOOK_ROW" : kind === "range" ? "RANGE" : kind === "table_point" || kind === "point" ? "POINT_ESTIMATE" : "MIDPOINT_PLUS_MINUS";
         found.push({
           excerpt: m[0],
           low: scaled(bounds.low),
@@ -397,7 +459,7 @@ export function guidanceRanges(text: string, periodOf: ((at: number, len: number
           statedAs,
         });
         periods.push(periodOf ? periodOf(at, m[0].length) : null);
-        if (twoColumns && column === 0 && kind !== "pm_amount" && kind !== "pm_points") {
+        if (twoColumns && column === 0 && kind !== "pm_amount" && kind !== "pm_points" && kind !== "point") {
           const rest = text.slice(at + m[0].length);
           let second: { text: string; low: string; high: string } | null = null;
           if (kind === "table_pm") {
@@ -430,9 +492,11 @@ export function guidanceRanges(text: string, periodOf: ((at: number, len: number
   };
   return {
     revenue: pick(true, { re: REVENUE_FIRST_RE, kind: "range" }, { re: KEYWORD_FIRST_RE, kind: "range" }, { re: METRIC_FIRST_REVENUE_RE, kind: "range" },
-      { re: METRIC_FIRST_REVENUE_PM_RE, kind: "pm_amount" }, { re: TABLE_REVENUE_RE, kind: "table" }, { re: TABLE_REVENUE_PM_RE, kind: "table_pm" }),
+      { re: METRIC_FIRST_REVENUE_PM_RE, kind: "pm_amount" }, { re: TABLE_REVENUE_RE, kind: "table" }, { re: TABLE_REVENUE_PM_RE, kind: "table_pm" },
+      { re: EXPECT_REVENUE_RE, kind: "range" }, { re: EXPECT_REVENUE_PM_RE, kind: "pm_amount" }, { re: EXPECT_REVENUE_POINT_RE, kind: "point" }, { re: GUIDED_REVENUE_POINT_RE, kind: "point" }),
     grossMargin: pick(false, { re: GROSS_MARGIN_RE, kind: "range" }, { re: METRIC_FIRST_GROSS_MARGIN_RE, kind: "range" },
-      { re: METRIC_FIRST_GROSS_MARGIN_PM_RE, kind: "pm_points" }, { re: TABLE_GROSS_MARGIN_RE, kind: "table" }, { re: TABLE_GROSS_MARGIN_POINT_RE, kind: "table_point" }),
+      { re: METRIC_FIRST_GROSS_MARGIN_PM_RE, kind: "pm_points" }, { re: TABLE_GROSS_MARGIN_RE, kind: "table" }, { re: TABLE_GROSS_MARGIN_POINT_RE, kind: "table_point" },
+      { re: METRIC_FIRST_GROSS_MARGIN_POINT_RE, kind: "point" }),
     eps: pick(false, { re: EPS_RE, kind: "range" }, { re: EPS_CONTINUATION_RE, kind: "range" }, { re: METRIC_FIRST_EPS_RE, kind: "range" }, { re: METRIC_FIRST_EPS_PM_RE, kind: "pm_amount" },
       { re: TABLE_EPS_RE, kind: "table" }, { re: TABLE_EPS_PM_RE, kind: "table_pm" }),
   };

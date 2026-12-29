@@ -244,6 +244,28 @@ _TABLE_EPS_PM_RE = re.compile(rf"\b(?:(?:adjusted|non-GAAP|GAAP)\s+)?(?:diluted\
 _APPROX = r"(?:approximately|about|~)\s*"
 _TABLE_GROSS_MARGIN_POINT_RE = re.compile(rf"\b(?:(?:adjusted|non-GAAP|GAAP)\s+)?gross margins?{_TABLE_FOOTNOTE}{_ROW_LEAD}{_APPROX}([0-9]{{1,2}}(?:\.[0-9]+)?)\s*%", _F)
 _TABLE_HEADING_RE = re.compile(r"\b(?:guidance|outlook)\b", _F)
+# Prose guidance the patterns above miss (4.2.2): "AMD expects revenue to be approximately $17 billion, plus or minus 3%",
+# "We expect fourth quarter 2026 total revenue to be in the range of $73-76 billion" (META), "Forecasting fourth-quarter 2026
+# revenue of $15.0 billion to $16.0 billion" (INTC), "First quarter revenue guidance of approximately $38.7 billion" (AVGO).
+# Only period and total words may stand before "revenue", so a segment's or a cost line's figure is never the company's;
+# "revenue guidance of" must open its sentence or bullet, so "above our revenue guidance of approximately $10 billion" is not guidance.
+_COMPANY_WORD = r"(?:its|our|the|net|total|consolidated|GAAP|non-GAAP|first|second|third|fourth|fiscal|full|quarter|year|half|of|for|Q[1-4]|FY\s?(?:20)?[0-9]{2}|20[0-9]{2})"
+_EXPECT_REVENUE = rf"\b(?:expect(?:s|ing)?|forecast(?:s|ing)?|anticipat(?:es?|ing))\s+(?:{_COMPANY_WORD}[\s-]+){{0,10}}revenues?\b(?:\s+(?:to|be|of|at|is|between|in|the|range|from))*\s*"
+_GUIDED_REVENUE = rf"(?:^|[.;:!?•●▪◦\n])\s*(?:{_COMPANY_WORD}[\s-]+){{0,10}}revenues?\s+(?:guidance|outlook|forecast)\s+(?:of|is|at)\s+"
+_EXPECT_REVENUE_RE = re.compile(rf"{_EXPECT_REVENUE}\$\s*{_AMOUNT}{_RANGE_SEP}\$?\s*{_AMOUNT}", _F)
+_EXPECT_REVENUE_PM_RE = re.compile(rf"{_EXPECT_REVENUE}(?:{_APPROX})?\$\s*{_PM_NUMBER}{_PM_UNIT}{_PM_TOLERANCE}", _F)
+# One approximate value, read when neither a range nor a tolerance follows it (_POINT_CONTINUES_RE).
+_EXPECT_REVENUE_POINT_RE = re.compile(rf"{_EXPECT_REVENUE}{_APPROX}\$\s*{_AMOUNT}", _F)
+_GUIDED_REVENUE_POINT_RE = re.compile(rf"{_GUIDED_REVENUE}{_APPROX}\$\s*{_AMOUNT}", _F)
+_METRIC_FIRST_GROSS_MARGIN_POINT_RE = re.compile(rf"\bgross margins?\b[^.$%]{{0,120}}?{_FORWARD_VERB}\s+{_APPROX}([0-9]{{1,2}}(?:\.[0-9]+)?)\s*%", _F)
+_POINT_CONTINUES_RE = re.compile(rf"^\s*,?\s*(?:to|and|-|–|—|{_PLUS_MINUS})\s*\$?\s*[0-9]", _F)
+# "GAAP and non-GAAP gross margins are expected to be 74.9% and 75.0%, respectively, plus or minus 50 basis points" (NVDA):
+# two values, one per basis, not a range (4.2.2). Two values for anything else (two quarters) are not read.
+_RESPECTIVELY_RE = re.compile(r"^\s*,?\s*respectively\b", _F)
+_BASIS_PAIR_RE = re.compile(r"\b(non-?\s?GAAP|GAAP) and (non-?\s?GAAP|GAAP)\b", _F)
+_PAIR_POINTS_RE = re.compile(rf"^\s*,?\s*{_PLUS_MINUS}\s*([0-9]+(?:\.[0-9]+)?)\s*(basis points?|bps|percentage points?|%)", _F)
+_PAIR_AMOUNT_RE = re.compile(rf"^{_PM_TOLERANCE}", _F)
+_PAIR_VALUE_RE = re.compile(r"^([0-9][0-9,]*(?:\.[0-9]+)?)(?:\s*([a-z]+))?", _F)
 # "... diluted EPS of $5.82 to $5.92 and adjusted diluted EPS of $6.65 to $6.75" (VRT): the second range.
 _EPS_CONTINUATION_RE = re.compile(r"\band (?:adjusted|non-GAAP|GAAP) (?:diluted )?(?:eps|earnings per share|net income per share) of \$\s*([0-9]+(?:\.[0-9]+)?)\s*(?:to|-|–|—)\s*\$?\s*([0-9]+(?:\.[0-9]+)?)", _F)
 
@@ -361,12 +383,46 @@ def _range_basis(text: str, at: int, length: int, anchor: int | None = None) -> 
     ... Guidance ... • Revenue: $3.4B - $3.8B" is not a non-GAAP range (2.5.21)."""
     if anchor is None:
         anchor = at
+    tail = _CLAUSE_TAIL_RE.match(text[at + length:])
+    return _clause_basis(_clause_before(text, anchor) + text[anchor:at + length] + (tail.group(0) if tail else ""))
+
+
+def _clause_before(text: str, anchor: int) -> str:
+    """The clause up to a range's first amount: the 200 characters before it, from the last clause break."""
     before = text[max(0, anchor - 200):anchor]
     start = 0
     for m in _CLAUSE_START_RE.finditer(before):
         start = m.end()
-    tail = _CLAUSE_TAIL_RE.match(text[at + length:])
-    return _clause_basis(before[start:] + text[anchor:at + length] + (tail.group(0) if tail else ""))
+    return before[start:]
+
+
+def _basis_pair(text: str, m: re.Match, first_at: int) -> list[dict]:
+    """"A and B, respectively" as one entry per basis, each with the shared tolerance; [] when the two values are not two bases."""
+    pair = _BASIS_PAIR_RE.search(_clause_before(text, first_at))
+    if not pair or _column_basis(pair.group(1)) == _column_basis(pair.group(2)):
+        return []
+    said = _RESPECTIVELY_RE.search(text[m.end():])
+    word = said.group(0) if said else ""
+    rest = text[m.end() + len(word):]
+    percent = re.search(r"%\s*$", m.group(0)) is not None
+    points = _PAIR_POINTS_RE.search(rest) if percent else None
+    amount = None if percent else _PAIR_AMOUNT_RE.search(rest)
+    out = []
+    for i in (1, 2):
+        v = _PAIR_VALUE_RE.search(m.group(i).strip())
+        if not v:
+            return []
+        value = f"{v.group(1)} {v.group(2)}" if v.group(2) else v.group(1)
+        if points:
+            bounds = _point_bounds(v.group(1), points.group(1), points.group(2))
+        elif amount:
+            bounds = _pm_bounds(v.group(1), v.group(2), amount.group(1), amount.group(2), amount.group(3))
+        else:
+            bounds = None
+        out.append({"excerpt": m.group(0) + word + ((points or amount).group(0) if bounds else ""),
+                    "low": bounds["low"] if bounds else value, "high": bounds["high"] if bounds else value,
+                    "basis": _column_basis(pair.group(i)), "statedAs": "MIDPOINT_PLUS_MINUS" if bounds else "POINT_ESTIMATE"})
+    return out
 
 
 def guidance_ranges(text: str, period_of=None) -> dict:
@@ -388,13 +444,21 @@ def guidance_ranges(text: str, period_of=None) -> dict:
                     bounds = _pm_bounds(m.group(1), m.group(2), m.group(3), m.group(4), m.group(5))
                 elif kind == "pm_points":
                     bounds = _point_bounds(m.group(1), m.group(2), m.group(3))
-                elif kind == "table_point":
+                elif kind in ("table_point", "point"):
                     bounds = {"low": m.group(1), "high": m.group(1)}
                 else:
                     bounds = {"low": m.group(1), "high": m.group(2)}
                 if not bounds:
                     continue
                 first_at = m.start(1) if m.start(1) >= 0 else at
+                after = text[m.end():]
+                if kind == "point" and _POINT_CONTINUES_RE.search(after):
+                    continue
+                if kind == "range" and _RESPECTIVELY_RE.search(after):
+                    for entry in _basis_pair(text, m, first_at):
+                        found.append(entry)
+                        periods.append(period_of(at, len(m.group(0))) if period_of else None)
+                    continue
                 # An unscaled amount takes the outlook table's stated scale: "$10,300 - $10,800" (in millions).
                 scale_word = None
                 if money and not re.search(r"[a-z]\s*$", bounds["low"], _F) and not re.search(r"[a-z]\s*$", bounds["high"], _F):
@@ -410,7 +474,7 @@ def guidance_ranges(text: str, period_of=None) -> dict:
                 if columns and _column_basis(columns.group(1)) != _column_basis(columns.group(2)):
                     two_columns = [_column_basis(columns.group(1)), _column_basis(columns.group(2))]
                 column = 1 if two_columns and re.search(r"\bN/A\s*\$?\s*$", text[max(0, first_at - 12):first_at], _F) else 0
-                stated_as = "OUTLOOK_ROW" if kind == "table" else "RANGE" if kind == "range" else "POINT_ESTIMATE" if kind == "table_point" else "MIDPOINT_PLUS_MINUS"
+                stated_as = "OUTLOOK_ROW" if kind == "table" else "RANGE" if kind == "range" else "POINT_ESTIMATE" if kind in ("table_point", "point") else "MIDPOINT_PLUS_MINUS"
                 found.append({
                     "excerpt": m.group(0), "low": scaled(bounds["low"]), "high": scaled(bounds["high"]),
                     # A table row's basis is its own label: the rows above it belong to other metrics.
@@ -418,7 +482,7 @@ def guidance_ranges(text: str, period_of=None) -> dict:
                     "statedAs": stated_as,
                 })
                 periods.append(period_of(at, len(m.group(0))) if period_of else None)
-                if two_columns and column == 0 and kind not in ("pm_amount", "pm_points"):
+                if two_columns and column == 0 and kind not in ("pm_amount", "pm_points", "point"):
                     rest = text[m.end():]
                     second = None
                     if kind == "table_pm":
@@ -447,9 +511,11 @@ def guidance_ranges(text: str, period_of=None) -> dict:
         return {**primary, "alternates": alternates}
     return {
         "revenue": pick(True, (_REVENUE_FIRST_RE, "range"), (_KEYWORD_FIRST_RE, "range"), (_METRIC_FIRST_REVENUE_RE, "range"),
-                        (_METRIC_FIRST_REVENUE_PM_RE, "pm_amount"), (_TABLE_REVENUE_RE, "table"), (_TABLE_REVENUE_PM_RE, "table_pm")),
+                        (_METRIC_FIRST_REVENUE_PM_RE, "pm_amount"), (_TABLE_REVENUE_RE, "table"), (_TABLE_REVENUE_PM_RE, "table_pm"),
+                        (_EXPECT_REVENUE_RE, "range"), (_EXPECT_REVENUE_PM_RE, "pm_amount"), (_EXPECT_REVENUE_POINT_RE, "point"), (_GUIDED_REVENUE_POINT_RE, "point")),
         "grossMargin": pick(False, (_GROSS_MARGIN_RE, "range"), (_METRIC_FIRST_GROSS_MARGIN_RE, "range"),
-                            (_METRIC_FIRST_GROSS_MARGIN_PM_RE, "pm_points"), (_TABLE_GROSS_MARGIN_RE, "table"), (_TABLE_GROSS_MARGIN_POINT_RE, "table_point")),
+                            (_METRIC_FIRST_GROSS_MARGIN_PM_RE, "pm_points"), (_TABLE_GROSS_MARGIN_RE, "table"), (_TABLE_GROSS_MARGIN_POINT_RE, "table_point"),
+                            (_METRIC_FIRST_GROSS_MARGIN_POINT_RE, "point")),
         "eps": pick(False, (_EPS_RE, "range"), (_EPS_CONTINUATION_RE, "range"), (_METRIC_FIRST_EPS_RE, "range"),
                     (_METRIC_FIRST_EPS_PM_RE, "pm_amount"), (_TABLE_EPS_RE, "table"), (_TABLE_EPS_PM_RE, "table_pm")),
     }
