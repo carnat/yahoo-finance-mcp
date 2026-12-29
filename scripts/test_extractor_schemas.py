@@ -38,6 +38,10 @@ def _parse(raw: str) -> dict:
 # Tests for helper functions
 # ---------------------------------------------------------------------------
 
+# These calls reach SEC when the network allows it. A read that failed says so (4.2.4); it was reported as NOT_FOUND.
+SEC_NOT_READ = "PROVIDER_ERROR"
+
+
 class TestSafeJsonLoads(unittest.TestCase):
     def test_valid_dict(self):
         result = srv._safe_json_loads('{"ok": true, "value": 1}')
@@ -267,7 +271,7 @@ class TestExtractRiskFactorMentionsShape(unittest.TestCase):
 
     def test_status_values(self):
         result = self._call("AAPL", ["Zxyz99NonexistentTerm"])
-        self.assertIn(result.get("status"), ("FOUND", "FOUND_NO_EXCERPT", "NOT_FOUND"))
+        self.assertIn(result.get("status"), ("FOUND", "FOUND_NO_EXCERPT", "NOT_FOUND", SEC_NOT_READ))
 
     def test_empty_terms_returns_not_found(self):
         result = self._call("AAPL", [])
@@ -297,8 +301,9 @@ class TestExtractCustomerConcentrationShape(unittest.TestCase):
             self.assertIn("valuePct", c)
 
     def test_status_values(self):
+        # A ticker that does not exist has no filing to find nothing in (4.2.4).
         result = self._call("ZZZZINVALID99")
-        self.assertIn(result.get("status"), ("FOUND", "NOT_DISCLOSED", "NOT_FOUND"))
+        self.assertIn(result.get("status"), ("TICKER_NOT_FOUND", SEC_NOT_READ))
 
 
 class TestExtractChinaExposureShape(unittest.TestCase):
@@ -331,6 +336,7 @@ class TestExtractChinaExposureShape(unittest.TestCase):
             "NOT_DISCLOSED",
             "NOT_FOUND",
             "CONFLICTING",
+            SEC_NOT_READ,
         }
         self.assertIn(result.get("overallStatus"), valid,
                       f"Unexpected overallStatus: {result.get('overallStatus')!r}")
