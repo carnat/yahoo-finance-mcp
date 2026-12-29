@@ -102,6 +102,7 @@ import {
   getThaiFundNavBatch,
 } from "./sec-thailand.js";
 import { normalizeClassShareTicker, validateAccession, validateTicker } from "./validate.js";
+import { accessionNotFoundEnvelope, isAccessionNotFound, resolveSecFiling } from "./sec.js";
 import { buildValuationEvidencePack, getConsensusForecastCurve, getEpsRevisions, getEvidenceCut, getEvidenceQuality, listEvidenceCuts } from "./evidence-pack.js";
 import { withAuthorityBoundary } from "./evidence.js";
 import { parseMinAdvUsd } from "./deprecations.js";
@@ -398,15 +399,26 @@ async function computeHash(data: string): Promise<string> {
   return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function resolveSecDocumentUrl(
-  ticker: string,
-  filingType: string,
-  limit: number
-): Promise<string | null> {
-  const listed = JSON.parse(await listSecCompanyFilings(ticker, filingType, limit)) as Record<string, unknown>;
-  const filings = (listed.filings as Record<string, unknown>[]) ?? [];
-  const first = filings[0] ?? {};
-  return (first.documentUrl as string | null) ?? (first.primaryDocumentUrl as string | null) ?? null;
+/**
+ * The document of the latest filing of a type, or the failure to return: SEC could not be read (retryable), the ticker has
+ * no SEC registrant, or it has no such filing. Until 4.2.3 each of them read "Invalid SEC URL" or "no 10-K filing" (4.2.4).
+ */
+async function latestFilingDocument(tool: string, ticker: string, filingType: string, accessionNumber: string | null = null): Promise<{ url: string; warnings: Record<string, unknown>[] } | { failure: string }> {
+  const resolved = await resolveSecFiling(ticker, filingType, accessionNumber);
+  if (resolved.ok) return { url: resolved.filing.documentUrl, warnings: resolved.filing.warnings };
+  if (isAccessionNotFound(resolved.error)) return { failure: accessionNotFoundEnvelope(resolved.error) };
+  const status = String(resolved.error.status ?? "");
+  if (status === "PROVIDER_ERROR") {
+    return { failure: JSON.stringify({ ok: false, error: { code: "PROVIDER_ERROR", message: String(resolved.error.message), retryable: true } }) };
+  }
+  return { failure: mcpFailure(tool, status, status === "TICKER_NOT_FOUND" ? `Could not find EDGAR submissions for ticker '${ticker}'` : `No ${filingType} filing document found for '${ticker}'`) };
+}
+
+/** A filing tool's answer with the resolver's warnings: a 10-K request answered from a 20-F says so. */
+function withFilingWarnings(answer: string, warnings: Record<string, unknown>[]): string {
+  if (warnings.length === 0) return answer;
+  const payload = JSON.parse(answer) as Record<string, unknown>;
+  return JSON.stringify({ ...payload, warnings: [...(Array.isArray(payload.warnings) ? payload.warnings : []), ...warnings] });
 }
 
 function secIndexTablesPayload(indexPayload: Record<string, unknown>, offset: number, limit: number): string {
@@ -971,10 +983,9 @@ const TOOL_HANDLERS: ReadonlyMap<string, ToolHandler> = new Map<string, ToolHand
     const sectionName = args.section_name != null
       ? str(args.section_name)
       : str((args.selector as Record<string, unknown> | undefined)?.item, "Item 1A");
-    const docUrl = args.document_url != null
-      ? str(args.document_url)
-      : await resolveSecDocumentUrl(ticker, filingType, 1);
-    return getFilingSection(ticker, sectionName, str(docUrl), num(args.context_chars, 3000));
+    if (args.document_url != null) return getFilingSection(ticker, sectionName, str(args.document_url), num(args.context_chars, 3000));
+    const latest = await latestFilingDocument("get_sec_filing_section", ticker, filingType);
+    return "failure" in latest ? latest.failure : withFilingWarnings(await getFilingSection(ticker, sectionName, latest.url, num(args.context_chars, 3000)), latest.warnings);
   }],
   ["list_sec_filing_tables", async (args) => {
     const ticker = str(args.ticker);
@@ -990,11 +1001,10 @@ const TOOL_HANDLERS: ReadonlyMap<string, ToolHandler> = new Map<string, ToolHand
   ["get_sec_filing_table", async (args) => {
     const ticker = str(args.ticker);
     const filingType = str(args.filing_type ?? args.form_type, "10-K");
-    const docUrl = args.document_url != null
-      ? str(args.document_url)
-      : (JSON.parse(await getSecFilingIndex(ticker, filingType, str(args.period, "latest"), args.accession_number != null ? str(args.accession_number) : null)) as Record<string, unknown>).documentUrl;
-    if (!docUrl) return JSON.stringify({ ok: false, error: { code: "FILING_NOT_FOUND_TRY_OTHER_TYPE", message: `No ${filingType} filing document found for '${ticker}'` } });
-    return getFilingTable(ticker, str(docUrl), num(args.table_index, 0), num(args.max_rows, 30));
+    if (args.document_url != null) return getFilingTable(ticker, str(args.document_url), num(args.table_index, 0), num(args.max_rows, 30));
+    const latest = await latestFilingDocument("get_sec_filing_table", ticker, filingType, args.accession_number != null ? str(args.accession_number) : null);
+    if ("failure" in latest) return latest.failure;
+    return withFilingWarnings(await getFilingTable(ticker, latest.url, num(args.table_index, 0), num(args.max_rows, 30)), latest.warnings);
   }],
   ["search_sec_filing_text", (args) => {
     return searchFilingText(
