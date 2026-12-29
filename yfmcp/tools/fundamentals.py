@@ -17,7 +17,7 @@ import json
 import math
 import re as _re
 import sys
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Callable, Literal
 
 import pandas as pd
 import yfinance as yf
@@ -2391,6 +2391,12 @@ def _consensus_policy(horizon_years: Any, min_analyst_count: Any, conflict_toler
     return {**_ev.DEFAULT_CONSENSUS_POLICY, "horizonYears": int(horizon), "minAnalystCount": int(minimum), "conflictTolerancePct": tolerance}
 
 
+def _observation_curve(curve: dict, policy: dict, with_defaults: Callable[[], dict]) -> dict:
+    """The curve kept as the day's observation. It is written once and read by everyone, so it always uses the default
+    settings, whatever this caller asked for; ``curve`` itself is reused when it was built with them."""
+    return curve if policy == _ev.DEFAULT_CONSENSUS_POLICY else with_defaults()
+
+
 def _write_consensus_observation(ticker: str, curve: dict, observed_at: str) -> dict:
     key = _ev.consensus_observation_key(ticker, observed_at)
     body = _ev.canonical_json({
@@ -2462,7 +2468,9 @@ async def get_consensus_forecast_curve(
     (inputs, _, splits), (naming, naming_failed) = await asyncio.gather(_consensus_providers(ticker), _consensus_naming(ticker))
     curve = _curve_with_naming_read(_ev.build_consensus_curve(ticker, inputs, as_of, policy, naming, splits), naming_failed)
     # The first observation of the day is kept; later calls report ALREADY_STORED.
-    observation = _write_consensus_observation(ticker, curve, as_of)
+    kept = _observation_curve(curve, policy, lambda: _curve_with_naming_read(
+        _ev.build_consensus_curve(ticker, inputs, as_of, _ev.DEFAULT_CONSENSUS_POLICY, naming, splits), naming_failed))
+    observation = _write_consensus_observation(ticker, kept, as_of)
     return json.dumps({**curve, "storage": {"consensusObservation": observation}})
 
 

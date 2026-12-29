@@ -3321,6 +3321,17 @@ F-024, F-026, F-029). Both runtimes change alike.
   (SEC-004).
 - **Rollback:** set `invocation_logs = true` and redeploy (this logs the path token again).
 
+## Daily Consensus Observation Uses The Default Settings
+
+- **Why:** the daily observation (`consensus-history/<TICKER>/<date>.json`) is one shared record per ticker and day, so
+  it should not depend on one call's `horizon_years`, `min_analyst_count` or `conflict_tolerance_pct`.
+- **Change, both runtimes:** the observation is always built with the default settings, from the same provider inputs
+  and with no extra request. The caller's own result is unchanged. Records already stored are left as they are.
+- **Worker only:** a caller without the key-gated providers (`paidProviders` false) writes no observation; its status is
+  the existing `SKIPPED` with a null key.
+- **Tests:** `scripts/test_evidence_tools.py`, both runtimes.
+- **Rollback:** revert.
+
 ## Linear-Time HTML Stripping, raw_text Limit And Redirect Headers (4.0.3)
 
 - **Why:** the two Medium security findings SEC-002 and SEC-003 in the full audit of 2026-12-13. Both runtimes, no new

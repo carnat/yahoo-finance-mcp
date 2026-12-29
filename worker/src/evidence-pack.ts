@@ -39,7 +39,7 @@ import {
 import { getEvidenceStore, putOnce, sha256Hex } from "./evidence-store.js";
 import { ErrorCode, getServerVersion, getWorkerVar, mcpFailure, normalizeStatusConfidence } from "./response.js";
 import { validateTicker } from "./validate.js";
-import { withBudgetWatch } from "./request-context.js";
+import { paidProvidersAllowed, withBudgetWatch } from "./request-context.js";
 import { majorPrice } from "./valuation.js";
 import {
   extractCapitalStructure,
@@ -185,7 +185,20 @@ function consensusPolicy(horizonYears: number, minAnalystCount: number, conflict
   return { ...DEFAULT_CONSENSUS_POLICY, horizonYears, minAnalystCount, conflictTolerancePct };
 }
 
+/**
+ * The curve kept as the day's observation. It is written once and read by everyone, so it always uses the default
+ * settings, whatever this caller asked for; `curve` itself is reused when it was built with them.
+ */
+function observationCurve(curve: Rec, policy: ConsensusPolicy, withDefaults: () => Rec): Rec {
+  const isDefault = policy.horizonYears === DEFAULT_CONSENSUS_POLICY.horizonYears
+    && policy.minAnalystCount === DEFAULT_CONSENSUS_POLICY.minAnalystCount
+    && policy.conflictTolerancePct === DEFAULT_CONSENSUS_POLICY.conflictTolerancePct;
+  return isDefault ? curve : withDefaults();
+}
+
 async function writeConsensusObservation(ticker: string, curve: Rec, observedAt: string): Promise<Rec> {
+  // A caller without the key-gated providers sees a curve that lacks them, which must not become the day's record.
+  if (!paidProvidersAllowed()) return { status: "SKIPPED", key: null };
   const key = consensusObservationKey(ticker, observedAt);
   const body = canonicalJson({
     schema: CONSENSUS_OBSERVATION_SCHEMA,
@@ -260,7 +273,9 @@ export async function getConsensusForecastCurve(
   const [{ inputs, splits }, { naming, readFailed }] = await Promise.all([consensusProviders(ticker), secFiscalYearNaming(ticker)]);
   const curve = curveWithNamingRead(buildConsensusCurve(ticker, inputs, asOf, policy, naming, splits), readFailed);
   // The first observation of the day is kept; later calls report ALREADY_STORED.
-  const observation = await writeConsensusObservation(ticker, curve, asOf);
+  const kept = observationCurve(curve, policy, () =>
+    curveWithNamingRead(buildConsensusCurve(ticker, inputs, asOf, DEFAULT_CONSENSUS_POLICY, naming, splits), readFailed));
+  const observation = await writeConsensusObservation(ticker, kept, asOf);
   return JSON.stringify({ ...curve, storage: { consensusObservation: observation } });
 }
 
@@ -413,7 +428,9 @@ export async function buildValuationEvidencePack(ticker: string, horizonYears = 
   const stored = persist
     ? await putOnce(key, bytes, { ticker: symbol, sha256: sha, serverVersion: getServerVersion() })
     : { status: "SKIPPED" as const };
-  const observation = persist ? await writeConsensusObservation(symbol, curve, cutoff) : { status: "SKIPPED", key: null };
+  const kept = observationCurve(curve, policy, () =>
+    curveWithNamingRead(buildConsensusCurve(symbol, inputs, cutoff, DEFAULT_CONSENSUS_POLICY, naming, splits), readFailed));
+  const observation = persist ? await writeConsensusObservation(symbol, kept, cutoff) : { status: "SKIPPED", key: null };
 
   return JSON.stringify({
     ...document,
