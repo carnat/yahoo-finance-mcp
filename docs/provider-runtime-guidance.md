@@ -2778,6 +2778,18 @@ F-024, F-026, F-029). Both runtimes change alike.
   emitted.
 - **Rollback:** revert the release.
 
+## Preview URLs Closed Between Deploys
+
+- **Why:** only the deploy's candidate checks use preview URLs, so nothing needs them between deploys. This completes
+  the 4.2.0 preview expiry.
+- **Change:** `preview_urls = false` in `worker/wrangler.toml`. The deploy workflow turns preview URLs on just before
+  the candidate upload and off again in `close_previews`, which runs even when a job fails or the run is cancelled
+  (`scripts/worker_version_promotion.py set-previews on|off`, Workers Scripts Subdomain API). The switch is one per
+  Worker, so turning it off closes the URLs of every version. No tool output change.
+- **Effect:** outside a deploy no preview URL answers.
+- **Tests:** `scripts/test_smoke_architecture.py`.
+- **Rollback:** revert; the next deploy leaves preview URLs on.
+
 ## Telemetry (2.11.1)
 
 - **Why:** R4 Q10. A latency and error baseline is needed before Phase 4. Release type: patch. No tool output

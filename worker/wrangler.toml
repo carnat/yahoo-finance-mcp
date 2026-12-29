@@ -3,7 +3,9 @@ main = "src/index.ts"
 compatibility_date = "2026-09-21"
 # AsyncLocalStorage (node:async_hooks) attributes Yahoo cache use to each request.
 compatibility_flags = ["nodejs_als"]
-preview_urls = true
+# Off between deploys: only the candidate checks use preview URLs. The deploy workflow turns them on for
+# those checks and off again afterwards.
+preview_urls = false
 
 [version_metadata]
 binding = "CF_VERSION_METADATA"
