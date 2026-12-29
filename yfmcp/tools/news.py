@@ -1360,9 +1360,10 @@ async def _collect_company_events(
 
     deduped = [_enrich_news_item_for_llm(item) for item in _dedupe_event_items(items, warnings)]
     # Event verification keeps every item and matches before capping (keep_all).
+    collected = deduped
     if not keep_all:
-        source_diagnostics.cut_counts = _cut_by_source(deduped, deduped[:max_cap])
         deduped = deduped[:max_cap]
+    source_diagnostics.cut_counts = _cut_by_source(collected, deduped)
     seen_warning_keys: set[str] = set()
     unique_warnings: list[dict] = []
     for w in warnings:
