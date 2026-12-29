@@ -418,7 +418,12 @@ async def _segment_revenue_from_filing_table(
         "searchedTerms": searched_terms,
     }
     if result:
-        result_period = f"FY{_re.sub(r'[^0-9]', '', result['column'])}" if result["column"] else None
+        # A quarterly report's column is a quarter or year to date, never a fiscal year: its own header says which (4.2.3,
+        # as geographic revenue since 2.5.9).
+        if _re.match(r"10-K|20-F|40-F", str(filing["filingType"] or ""), _re.IGNORECASE):
+            result_period = f"FY{result['columnFiscalYear']}" if result["columnFiscalYear"] is not None else None
+        else:
+            result_period = result["column"] if result["column"] and _re.search(r"\b\d{4}\b", result["column"], _re.ASCII) else None
         scale_assumed = result["unitScaleSource"] == "ASSUMED_MILLIONS"
         if scale_assumed:
             warnings.append(_UNIT_SCALE_ASSUMED_WARNING)

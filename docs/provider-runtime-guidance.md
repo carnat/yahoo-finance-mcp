@@ -3190,6 +3190,29 @@ F-024, F-026, F-029). Both runtimes change alike.
 - **Tests:** 21 new parity cases in `scripts/parity/cases_audit_2251.py`.
 - **Rollback:** redeploy 2.25.0.
 
+## Which Table Is Segment Revenue (4.2.3)
+
+- **Why:** the live 4.2.1 test of 2026-12-29. `extract_segment_revenue` returned MSFT's unearned revenue by segment
+  (57,936 / 14,942 / 2,834 million) as its segment revenue (139,996 / 137,791 / 54,052), and AMD's and TSLA's sales by
+  country as segments, each with status FOUND. Both runtimes change alike. Release type: patch. No output field, enum
+  value or warning code is added.
+- **What a table is about:** a plain list of rows is read only when its own introduction (the last sentence between the
+  table before it and this one) is not about another measure (unearned or deferred revenue, goodwill, assets,
+  depreciation, operating income) or about geography without the word "segment". A section or total row headed with
+  another measure ("Operating income:") is passed over.
+- **Layouts now read:** each segment as a heading over its own rows with a revenue row in each and a total block (MSFT,
+  AMZN, COST, ORCL); segments as columns ending in a total, over a revenue row (MU); a subtotal that replaces its parts
+  ("Total Client and Gaming", AMD). The segments must still sum to the total within 1%.
+- **Columns:** a column headed with a whole date ("December 27, 2025") is that fiscal year's, using the year the filing
+  tags for itself. A row with more cells than its header is read only when it has one amount per year beside its
+  percentages; a year over a group of columns (GE) could give another year's figure and is not read.
+- **`period`:** an annual filing's rows carry the column's fiscal year; a table with a "Total" column takes the year its
+  heading states (it was "FY" with no year). A quarterly filing's rows carry the column header as filed, never "FY2026",
+  as geographic revenue has since 2.5.9.
+- **Tests:** `scripts/parity/cases_segments_423.py`, with the tables of the MSFT, AMD, MU, ORCL, AMZN, COST, GE, TSLA,
+  NVDA, AVGO, COHR and GOOGL filings.
+- **Rollback:** redeploy 4.2.2.
+
 ## Guidance Wording and Target Periods (4.2.2)
 
 - **Why:** the live 4.2.1 test of 2026-12-29. `extract_guidance` answered NOT_DISCLOSED for four companies whose release

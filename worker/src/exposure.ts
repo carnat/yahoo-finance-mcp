@@ -25,6 +25,7 @@ import {
   type IxDocument,
 } from "./capital-structure.js";
 import { parseFilingPeriod } from "./sec-facts.js";
+import { documentFiscalYearFocus, fiscalYearOfPeriodEnd, textDate, TEXT_DATE_SOURCE } from "./fiscal-calendar.js";
 import { fundingCapexSchedule } from "./funding-schedule.js";
 import { operatingDriverLedger } from "./driver-ledger.js";
 import { parseShareScenarios, shareCountScenarios } from "./share-scenarios.js";
@@ -640,17 +641,146 @@ export interface SegmentTableResult {
   tableIndex: number;
   title: string | null;
   column: string | null;
+  // The fiscal year of the column read (internal: it labels the rows of an annual filing); null when the table states none.
+  columnFiscalYear: number | null;
   unitScale: "thousands" | "millions" | "billions" | "actual";
   unitMultiplier: number;
   unitScaleSource: UnitScaleSource;
 }
 
 const YEAR_CELL = /^(?:fy\s*)?(?:19|20)\d{2}$/i;
+// A column headed with a whole date is that fiscal year's (AMD's "December 27, 2025") (4.2.3).
+const DATE_CELL_RE = new RegExp(`^${TEXT_DATE_SOURCE}$`, "i");
+const ANY_YEAR_RE = /\b(?:19|20)\d{2}\b/g;
+// What a segment table, a section of it or its total is about when it is not revenue (4.2.3). "Unearned revenue by segment"
+// (MSFT) and "cost of revenue" name revenue without being it, so those phrases are taken out before revenue is looked for.
+const NOT_REVENUE_PHRASE_RE = /\b(?:unearned|deferred) (?:net )?(?:revenues?|sales)\b|\bcosts? of (?:goods sold|products? sold|(?:net )?revenues?|(?:net )?sales)\b|\bsales and marketing\b|\b(?:%|percent(?:age)?) of (?:total |net |consolidated )*(?:revenues?|sales)\b/gi;
+const REVENUE_WORD_RE = /\b(?:revenues?|sales)\b/i;
+const OTHER_MEASURE_RE = /\b(?:unearned|deferred|contract liabilit(?:y|ies)|performance obligations?|backlog|goodwill|intangibles?|assets?|inventor(?:y|ies)|depreciation|amortization|capital expenditures?|property|(?:operating|segment|net) (?:income|loss|profits?|expenses?|earnings|margins?|results?)|income|profits?|ebitda|gross margins?|costs?|expenses?|compensation|restructuring|employees|headcount)\b/i;
+// The same for a heading or a total row, which names its measure first, so a segment called "Asset Management" is not one.
+const OTHER_MEASURE_LABEL_RE = /^(?:(?:total|segment|net|consolidated|adjusted|identifiable) )*(?:unearned|deferred|goodwill|intangibles?|assets|depreciation|amortization|capital expenditures?|operating (?:income|loss|profits?|expenses?|earnings|margins?|results?)|income|loss|profits?|earnings|ebitda|gross (?:margins?|profits?)|margins?|costs?|expenses?)\b/i;
+const GEOGRAPHY_INTRO_RE = /\bgeograph|\bbilling location|\bship-?to\b|\bby (?:country|region)\b|\bcountry of\b/i;
+// A segment's own revenue line in a table of segment results ("Revenue", "Net sales", "Revenues(1)").
+const REVENUE_ROW_RE = /^(?:total )?(?:segment )?(?:net )?(?:revenues?|sales)(?: from external customers)?$/i;
+const SEGMENT_TOTAL_HEADING_RE = /^(?:totals?|consolidated|total (?:segments?|company|consolidated))$/i;
+const PERIOD_HEADING_RE = /\b(?:quarter|months?|years?|(?:19|20)\d{2})\b/i;
+
+const isOtherMeasure = (text: string): boolean => OTHER_MEASURE_RE.test(text) && !REVENUE_WORD_RE.test(text.replace(NOT_REVENUE_PHRASE_RE, " "));
+const isOtherMeasureLabel = (label: string): boolean => OTHER_MEASURE_LABEL_RE.test(label);
+const segmentLabel = (text: string): string => text.replace(/\s*\(\s*(?:\d{1,2}|[a-z])\s*\)\s*$/i, "").replace(/\s*:\s*$/, "").replace(/\s+/g, " ").trim();
+const sumsTo = (parts: SegmentTableRow[], total: number): boolean => Math.abs(parts.reduce((acc, row) => acc + row.value, 0) - total) <= Math.abs(total) * 0.01;
+
+type SegmentCell = { raw: string; value: number };
+type SegmentRead = { segments: SegmentTableRow[]; total: SegmentTableRow; column: string | null; year: number | null };
+
+/** The sentence that introduces a table: the last one of three words or more between the table before it and this one. */
+function tableIntro(html: string, pos: number): string {
+  const before = html.slice(Math.max(0, pos - 2_000), pos);
+  const text = stripHtmlTags(before.slice(before.toLowerCase().lastIndexOf("</table>") + 1)).replace(/\s+/g, " ").trim().slice(-600);
+  const sentences = text.split(/(?<=[.:;])\s+/).filter((s) => !/^\(?\s*(?:dollars |amounts |\$ )?in (?:thousands|millions|billions)\b/i.test(s) && (s.match(/[a-z]{2,}/gi) ?? []).length >= 3);
+  return sentences.length > 0 ? sentences[sentences.length - 1] : "";
+}
+
+/** Each segment as a heading over its own rows, with a revenue row in each and a total block (MSFT, AMZN, ORCL) (4.2.3). */
+function segmentBlocks(rows: string[][], valueOf: (row: string[]) => SegmentCell | null): Omit<SegmentRead, "column" | "year"> | null {
+  const blocks: Array<{ label: string; revenue: SegmentCell | null; rows: number }> = [];
+  for (const row of rows) {
+    const label = segmentLabel(row[0] ?? "");
+    const cell = row.length > 1 ? valueOf(row) : null;
+    if (!cell) {
+      if (label && row.length === 1) blocks.push({ label, revenue: null, rows: 0 });
+      continue;
+    }
+    const block = blocks[blocks.length - 1];
+    if (!block) continue;
+    block.rows++;
+    if (!block.revenue && REVENUE_ROW_RE.test(label)) block.revenue = cell;
+  }
+  const read = blocks.filter((b) => b.revenue && b.rows >= 2);
+  const total = read.find((b) => SEGMENT_TOTAL_HEADING_RE.test(b.label));
+  const segments = read.filter((b) => b !== total).map((b) => ({ label: b.label, rawValue: b.revenue!.raw, value: b.revenue!.value }));
+  if (!total || segments.length < 2 || segments.some((s) => PERIOD_HEADING_RE.test(s.label)) || total.revenue!.value <= 0 || !sumsTo(segments, total.revenue!.value)) return null;
+  return { segments, total: { label: total.label, rawValue: total.revenue!.raw, value: total.revenue!.value } };
+}
+
+/** Segments as columns ending in a total, over a revenue row (MU: "For the year ended 2026 | CMBU | ... | Total") (4.2.3). */
+function segmentColumns(rows: string[][], fiscalYear: number | null, yearsSeen: Set<number>): SegmentRead | null {
+  for (let h = 0; h < rows.length; h++) {
+    const header = rows[h];
+    if (header.length < 4 || !SEGMENT_TOTAL_HEADING_RE.test(segmentLabel(header[header.length - 1])) || header.slice(1).some((cell) => parseNumericCell(cell) != null)) continue;
+    const years = [...header[0].matchAll(ANY_YEAR_RE)].map((m) => Number(m[0]));
+    const year = years.length === 1 ? years[0] : null;
+    if (year != null) yearsSeen.add(year);
+    if (fiscalYear != null && year !== fiscalYear) continue;
+    const row = rows.slice(h + 1).find((r) => REVENUE_ROW_RE.test(segmentLabel(r[0] ?? "")));
+    if (!row || row.length !== header.length) continue;
+    const cells = row.slice(1).map((raw, i) => ({ label: segmentLabel(header[i + 1]), rawValue: raw, value: parseNumericCell(raw) }));
+    const total = cells[cells.length - 1];
+    const segments = cells.slice(0, -1).filter((c): c is SegmentTableRow => c.value != null && c.value !== 0);
+    if (total.value == null || total.value <= 0 || segments.length < 2 || !sumsTo(segments, total.value)) continue;
+    return { segments, total: total as SegmentTableRow, column: year != null ? header[0] : null, year };
+  }
+  return null;
+}
+
+/** One row per segment down to the total row. A subtotal replaces its parts (AMD's "Total Client and Gaming") and rows of another measure are passed over (4.2.3). */
+function segmentRows(rows: string[][], valueOf: (row: string[]) => SegmentCell | null): Omit<SegmentRead, "column" | "year"> | null {
+  let segments: SegmentTableRow[] = [];
+  let group: { label: string; start: number } | null = null;
+  let otherMeasure = false;
+  for (const row of rows) {
+    const label = (row[0] ?? "").trim();
+    const cell = row.length > 1 ? valueOf(row) : null;
+    if (!label) {
+      // An unlabeled numeric row after the segment rows is their total.
+      if (cell && segments.length >= 2) return totalled(segments, { label: "Total", rawValue: cell.raw, value: cell.value });
+      continue;
+    }
+    if (!cell) {
+      // A label-only row is a heading: of a measure ("Net revenue:", "Operating income:") or of a segment's own parts.
+      const heading = segmentLabel(label);
+      if (isOtherMeasureLabel(heading)) {
+        if (segments.length >= 2) return null;
+        otherMeasure = true;
+        segments = [];
+        group = null;
+      } else {
+        otherMeasure = false;
+        group = REVENUE_WORD_RE.test(heading) ? null : { label: heading, start: segments.length };
+      }
+      continue;
+    }
+    if (otherMeasure) continue;
+    const isTotal = /^total\b/i.test(label) || /^(?:consolidated|net sales|total net sales|total revenues?)$/i.test(label);
+    if (isTotal && group && segmentLabel(label).toLowerCase() === `total ${group.label.toLowerCase()}` && segments.length > group.start && sumsTo(segments.slice(group.start), cell.value)) {
+      segments = [...segments.slice(0, group.start), { label: group.label, rawValue: cell.raw, value: cell.value }];
+      group = null;
+      continue;
+    }
+    if (isTotal && isOtherMeasureLabel(label)) {
+      segments = [];
+      group = null;
+      continue;
+    }
+    if (isTotal) return totalled(segments, { label, rawValue: cell.raw, value: cell.value });
+    segments.push({ label, rawValue: cell.raw, value: cell.value });
+  }
+  return null;
+}
+
+function totalled(segments: SegmentTableRow[], total: SegmentTableRow): Omit<SegmentRead, "column" | "year"> | null {
+  return segments.length >= 2 && total.value > 0 && sumsTo(segments, total.value) ? { segments, total } : null;
+}
 
 /**
- * A reportable-segment revenue table in a filing: segment rows that sum to
- * the table's total row (within 1%), for the latest period column. The
- * table must follow text that mentions segments and revenue or sales.
+ * A reportable-segment revenue table in a filing: segments that sum to
+ * the table's total (within 1%), for the latest period column. The
+ * table must follow text that mentions segments and revenue or sales,
+ * and the introduction of a plain list of rows must not be about another
+ * measure or about geography (4.2.3: MSFT's unearned revenue and AMD's
+ * sales by billing location were returned as segment revenue). A table
+ * that states each segment's own revenue row and a total block needs only
+ * segments or businesses in that text (ORCL).
  * Returns the tables it considered (segmentTablesSeen) even when none of
  * them parses, so callers can tell "not parsed" from "not disclosed".
  * With `fiscalYear`, only that year's column is read; a table without it is skipped, and the year columns the
@@ -658,6 +788,7 @@ const YEAR_CELL = /^(?:fy\s*)?(?:19|20)\d{2}$/i;
  */
 export function extractSegmentTableFromHtml(html: string, fiscalYear: number | null = null): { result: SegmentTableResult | null; segmentTablesSeen: number; tablesScanned: number; yearsSeen: number[] } {
   const documentScale = lazyDocumentScale(html);
+  const focus = documentFiscalYearFocus(html);
   let tableIndex = -1;
   let segmentTablesSeen = 0;
   const yearsSeen = new Set<number>();
@@ -667,35 +798,53 @@ export function extractSegmentTableFromHtml(html: string, fiscalYear: number | n
     const pos = m.index ?? 0;
     const before = stripHtmlTags(html.slice(Math.max(0, pos - 2_000), pos)).replace(/\s+/g, " ").trim();
     const lead = before.slice(-400).toLowerCase();
-    if (!/segment/.test(lead) || !/revenue|net sales|sales/.test(lead)) continue;
-    segmentTablesSeen++;
+    const introduced = /segment/.test(lead) && /revenue|net sales|sales/.test(lead);
+    if (!introduced && !/segment|\bbusinesses\b/.test(lead)) continue;
+    // A plain list of rows is what its introduction says it is; a table with a revenue row of its own says so itself.
+    const intro = tableIntro(html, pos);
+    const listsRevenue = introduced && !isOtherMeasure(intro) && !(GEOGRAPHY_INTRO_RE.test(intro) && !/segment/i.test(intro));
+    if (listsRevenue) segmentTablesSeen++;
     const rows = parseFinancialTableRows(m[0]);
-    const headerIdx = rows.findIndex((row) => row.some((cell) => YEAR_CELL.test(cell)));
+    const headerIdx = rows.findIndex((row) => row.some((cell) => YEAR_CELL.test(cell) || DATE_CELL_RE.test(cell)));
     const header = headerIdx >= 0 ? rows[headerIdx] : null;
     let yearCol: number | null = null;
+    let columnYear: number | null = null;
+    let yearOrdinal = 0;
+    const tableYears: number[] = [];
     if (header) {
-      let latest = -1;
-      header.forEach((cell, i) => {
-        const year = YEAR_CELL.test(cell) ? Number(cell.replace(/\D/g, "")) : NaN;
-        if (!Number.isFinite(year)) return;
-        yearsSeen.add(year);
-        if (fiscalYear != null ? year === fiscalYear && yearCol == null : year > latest) {
-          latest = year;
+      const years = header.map((cell) => (YEAR_CELL.test(cell) ? Number(cell.replace(/\D/g, "")) : null));
+      const dates = header.map((cell) => {
+        const d = DATE_CELL_RE.exec(cell);
+        return d ? fiscalYearOfPeriodEnd(textDate(d[1], d[2], d[3])) : null;
+      });
+      // A date names its fiscal year by the period-end rule, moved by the year the filing states for its latest one
+      // (DG's year ended January 30, 2026 is its fiscal 2025).
+      const latestDate = Math.max(...dates.map((y) => y ?? -1));
+      const offset = focus != null && latestDate > 0 && Math.abs(focus - latestDate) <= 1 ? focus - latestDate : 0;
+      header.forEach((_, i) => {
+        const year = years[i] ?? (dates[i] != null ? dates[i]! + offset : null);
+        if (year == null) return;
+        tableYears.push(year);
+        if (fiscalYear != null ? year === fiscalYear && yearCol == null : columnYear == null || year > columnYear) {
+          columnYear = year;
           yearCol = i;
+          yearOrdinal = tableYears.length - 1;
         }
       });
     }
-    // A named year needs a column headed with it; a table without year columns cannot show which year it is.
-    if (fiscalYear != null && (header == null || yearCol == null)) continue;
+    if (listsRevenue) tableYears.forEach((y) => yearsSeen.add(y));
     // Without a year column, a "Total" column is the company figure: VRT's disaggregation table is by region
     // ("Americas | Asia Pacific | EMEA | Total"), and its first amount column is the Americas (2.5.20).
     const totalHeaderIdx = headerIdx >= 0 ? -1 : rows.findIndex((row) => row.slice(1).some((cell) => /^total$/i.test(cell.trim())) && !row.some((cell) => parseNumericCell(cell) != null));
     const columnHeader = header ?? (totalHeaderIdx >= 0 ? rows[totalHeaderIdx] : null);
     const valueCol: number | null = header ? yearCol : totalHeaderIdx >= 0 ? rows[totalHeaderIdx].findIndex((cell, i) => i > 0 && /^total$/i.test(cell.trim())) : null;
-    const valueOf = (row: string[]): { raw: string; value: number } | null => {
+    const valueOf = (row: string[]): SegmentCell | null => {
       if (columnHeader && valueCol != null) {
         const offset = Math.max(0, row.length - columnHeader.length);
-        const raw = row[valueCol + offset];
+        // Only the label cell may be missing from the header. A row with more cells than that is read when it has one
+        // amount per year beside its percentages; a year over a group of columns (GE) names no amount (4.2.3).
+        const amounts = offset > 1 ? row.slice(1).filter((cell) => !cell.includes("%") && (DASH_CELL_RE.test(cell) || parseNumericCell(cell) != null)) : null;
+        const raw = amounts ? (header && amounts.length === tableYears.length ? amounts[yearOrdinal] : undefined) : row[valueCol + offset];
         const value = raw != null ? parseNumericCell(raw) : null;
         return raw != null && value != null ? { raw, value } : null;
       }
@@ -705,40 +854,29 @@ export function extractSegmentTableFromHtml(html: string, fiscalYear: number | n
       }
       return null;
     };
-    const segments: SegmentTableRow[] = [];
-    let total: SegmentTableRow | null = null;
-    for (const row of rows.slice(Math.max(headerIdx, totalHeaderIdx) + 1)) {
-      const label = (row[0] ?? "").trim();
-      const cell = row.length > 1 ? valueOf(row) : null;
-      if (!label) {
-        // An unlabeled numeric row after the segment rows is their total.
-        if (cell && segments.length >= 2) total = { label: "Total", rawValue: cell.raw, value: cell.value };
-        if (total) break;
-        continue;
-      }
-      if (!cell) {
-        // A label-only row after segment rows starts another block
-        // (for example operating income); before them it is a heading.
-        if (segments.length > 0) break;
-        continue;
-      }
-      if (/^total\b/i.test(label) || /^(?:consolidated|net sales|total net sales|total revenues?)$/i.test(label)) {
-        total = { label, rawValue: cell.raw, value: cell.value };
-        break;
-      }
-      segments.push({ label, rawValue: cell.raw, value: cell.value });
+    const body = rows.slice(Math.max(headerIdx, totalHeaderIdx) + 1);
+    // A named year needs a column headed with it; a table without year columns cannot show which year it is.
+    const readable = fiscalYear == null || (header != null && yearCol != null);
+    const totalHeaderYears = totalHeaderIdx >= 0 ? [...rows[totalHeaderIdx][0].matchAll(ANY_YEAR_RE)].map((y) => Number(y[0])) : [];
+    const own = { column: columnHeader && valueCol != null ? columnHeader[valueCol] : null, year: header ? columnYear : totalHeaderYears.length === 1 ? totalHeaderYears[0] : null };
+    const blocks = readable ? segmentBlocks(body, valueOf) : null;
+    const read: SegmentRead | null = blocks ? { ...blocks, ...own }
+      : (introduced ? segmentColumns(rows, fiscalYear, yearsSeen) : null)
+        ?? (listsRevenue && readable ? withColumn(segmentRows(body, valueOf), own) : null);
+    if (!read) continue;
+    if (!listsRevenue) {
+      segmentTablesSeen++;
+      tableYears.forEach((y) => yearsSeen.add(y));
     }
-    if (!total || segments.length < 2 || total.value <= 0) continue;
-    const sum = segments.reduce((acc, row) => acc + row.value, 0);
-    if (Math.abs(sum - total.value) > total.value * 0.01) continue;
     const { multiplier: unitMultiplier, source: unitScaleSource } = detectUnitScale(m[0], html.slice(Math.max(0, pos - 3_000), pos), documentScale);
     return {
       result: {
-        segments,
-        total,
+        segments: read.segments,
+        total: read.total,
         tableIndex,
         title: before.slice(-300).split(/(?<=[.:])\s+/).pop() ?? null,
-        column: columnHeader && valueCol != null ? columnHeader[valueCol] : null,
+        column: read.column,
+        columnFiscalYear: read.year,
         unitScale: unitMultiplier === 1e9 ? "billions" : unitMultiplier === 1e6 ? "millions" : unitMultiplier === 1e3 ? "thousands" : "actual",
         unitMultiplier,
         unitScaleSource,
@@ -749,6 +887,10 @@ export function extractSegmentTableFromHtml(html: string, fiscalYear: number | n
     };
   }
   return { result: null, segmentTablesSeen, tablesScanned: tableIndex + 1, yearsSeen: [...yearsSeen].sort((a, b) => b - a) };
+}
+
+function withColumn(read: Omit<SegmentRead, "column" | "year"> | null, own: Pick<SegmentRead, "column" | "year">): SegmentRead | null {
+  return read ? { ...read, ...own } : null;
 }
 
 // accessionNumber is internal (not a tool param): a pinned query reads the pinned filing (2.24.0, F21).
@@ -870,7 +1012,11 @@ async function segmentRevenueFromFilingTable(
     searchedTerms,
   };
   if (result) {
-    const period = result.column ? `FY${result.column.replace(/\D/g, "")}` : null;
+    // A quarterly report's column is a quarter or year to date, never a fiscal year: its own header says which (4.2.3, as geographic revenue since 2.5.9).
+    const annual = /^(?:10-K|20-F|40-F)/i.test(String(filing.filingType ?? ""));
+    const period = annual
+      ? (result.columnFiscalYear != null ? `FY${result.columnFiscalYear}` : null)
+      : (result.column && /\b\d{4}\b/.test(result.column) ? result.column : null);
     const scaleAssumed = result.unitScaleSource === "ASSUMED_MILLIONS";
     if (scaleAssumed) warnings.push(UNIT_SCALE_ASSUMED_WARNING);
     return {
