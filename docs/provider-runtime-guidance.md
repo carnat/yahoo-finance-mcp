@@ -3190,6 +3190,27 @@ F-024, F-026, F-029). Both runtimes change alike.
 - **Tests:** 21 new parity cases in `scripts/parity/cases_audit_2251.py`.
 - **Rollback:** redeploy 2.25.0.
 
+## A Filing That Was Not Read Is Not a Finding (4.2.4)
+
+- **Why:** the live 4.2.1 test of 2026-12-29. While SEC was failing, `extract_customer_concentration` answered NOT_FOUND
+  for ANET, which names two customers of 16% and 26%; for a ticker that does not exist the same tool,
+  `extract_risk_factor_mentions` and `extract_exposure` answered NOT_FOUND too. Both runtimes change alike. Release type:
+  patch. No enum value or warning code is added: the statuses and codes are the ones the filing resolver and
+  `extract_segment_revenue` already return.
+- **Text extractors:** `extract_customer_concentration`, `extract_risk_factor_mentions`, `extract_china_exposure` and
+  `extract_exposure` report why the text was not read, as `status` (or the block's `status` and `overallStatus`) and
+  `code`: PROVIDER_ERROR with `retryable: true` when SEC could not be read, TICKER_NOT_FOUND, FILING_NOT_FOUND_TRY_OTHER_TYPE
+  or FILING_TEXT_NOT_AVAILABLE, with the resolver's `message` and `warnings`. NOT_FOUND now means the text was read. The
+  same statuses reach `query_sec_filing_index`.
+- **`get_sec_filing_section` and `get_sec_filing_table` without a `document_url`:** both use the shared filing resolver.
+  A failed lookup is a retryable PROVIDER_ERROR, an unknown ticker TICKER_NOT_FOUND, a missing form
+  FILING_NOT_FOUND_TRY_OTHER_TYPE; until 4.2.3 they read "Invalid SEC URL". A 10-K request for a company that files a
+  20-F reads the 20-F and says so with AUTO_20F_FALLBACK, as the other filing tools do.
+- **`search_sec_filing_text` in Python:** FILING_TEXT_NOT_AVAILABLE when SEC lists the filing asked for without a readable
+  primary document, as the Worker answers. It read "no such filing", or an older filing's text.
+- **Tests:** `scripts/parity/cases_failed_reads_424.py`.
+- **Rollback:** redeploy 4.2.3.
+
 ## Which Table Is Segment Revenue (4.2.3)
 
 - **Why:** the live 4.2.1 test of 2026-12-29. `extract_segment_revenue` returned MSFT's unearned revenue by segment

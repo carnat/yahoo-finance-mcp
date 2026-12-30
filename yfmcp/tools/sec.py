@@ -1895,6 +1895,11 @@ async def _sft_select_filings(
                                 message=unavailable)
         return empty_result(status="TICKER_NOT_FOUND", code="TICKER_NOT_FOUND", confidence="TICKER_NOT_FOUND",
                             message=f"Could not resolve EDGAR submissions for ticker '{ticker}'")
+    # The filing asked for is listed but SEC names no readable primary document for it: that is said, as the Worker's
+    # resolveSecFiling does; it is neither "no such filing" nor an older filing's text (4.2.4).
+    _, unreadable = await _resolve_sec_filing(ticker, filing_type, accession_number)
+    if unreadable and unreadable.get("status") == "FILING_TEXT_NOT_AVAILABLE":
+        return empty_result(**{**unreadable, "confidence": unreadable["code"]})
     recent = subs.get("filings", {}).get("recent", {})
     forms = [str(f) for f in recent.get("form", [])]
     accessions = recent.get("accessionNumber", [])
@@ -2312,17 +2317,32 @@ async def list_sec_company_filings(ticker: str, filing_type: str = "10-K", limit
     })
 
 
-async def _resolve_latest_sec_doc_url(ticker: str, filing_type: str = "10-K") -> str | None:
-    listed_raw = await list_sec_filings(ticker=ticker, form_type=filing_type, max_filings=1)
-    try:
-        listed = json.loads(listed_raw)
-        filings = listed.get("filings") if isinstance(listed, dict) else None
-        if isinstance(filings, list) and filings:
-            first = filings[0] if isinstance(filings[0], dict) else {}
-            return first.get("primaryDocumentUrl")
-    except Exception:
-        return None
-    return None
+async def _latest_filing_document(tool: str, ticker: str, filing_type: str) -> tuple[str | None, list[dict], str | None]:
+    """The Worker's latestFilingDocument: (url, warnings, None) for the latest filing of a type, or (None, [], failure).
+
+    SEC could not be read (retryable), the ticker has no SEC registrant, or it has no such filing. Until 4.2.3 each of
+    them read "Invalid SEC URL" (4.2.4).
+    """
+    err = _validate_ticker(ticker)
+    if err:
+        return None, [], _mcp_failure(tool, ErrorCode.INPUT_VALIDATION_ERROR, err)
+    filing, error = await _resolve_sec_filing(ticker, filing_type)
+    if filing is not None:
+        return filing["documentUrl"], filing["warnings"], None
+    status = str((error or {}).get("status") or "")
+    if status == "PROVIDER_ERROR":
+        return None, [], _lookup_unavailable_envelope(tool, str((error or {}).get("message")))
+    message = (f"Could not find EDGAR submissions for ticker '{ticker}'" if status == "TICKER_NOT_FOUND"
+               else f"No {filing_type} filing document found for '{ticker}'")
+    return None, [], _mcp_failure(tool, status, message)
+
+
+def _with_filing_warnings(answer: str, warnings: list[dict]) -> str:
+    """A filing tool's answer with the resolver's warnings: a 10-K request answered from a 20-F says so."""
+    if not warnings:
+        return answer
+    payload = json.loads(answer)
+    return json.dumps({**payload, "warnings": [*(payload["warnings"] if isinstance(payload.get("warnings"), list) else []), *warnings]})
 
 
 @yfinance_server.tool(name="get_sec_filing_outline", description="Canonical alias for get_filing_outline.")
@@ -2375,9 +2395,11 @@ async def get_sec_filing_section(
     document_url: str | None = None,
     context_chars: int = 3000,
 ) -> str:
-    resolved_doc_url = document_url or await _resolve_latest_sec_doc_url(ticker, filing_type)
     section = section_name or (selector or {}).get("item") or "Item 1A"
-    return await get_filing_section(ticker, str(section), str(resolved_doc_url), context_chars)
+    if document_url:
+        return await get_filing_section(ticker, str(section), document_url, context_chars)
+    url, warnings, failure = await _latest_filing_document("get_sec_filing_section", ticker, filing_type)
+    return failure if url is None else _with_filing_warnings(await get_filing_section(ticker, str(section), url, context_chars), warnings)
 
 
 @yfinance_server.tool(name="list_sec_filing_tables", description="List usable SEC filing tables with original indexes and excluded-table counts.")
@@ -2441,8 +2463,10 @@ def _sec_index_tables_payload(index_result: str, offset: int, limit: int) -> str
 
 @yfinance_server.tool(name="get_sec_filing_table", description="Get a selected SEC table; unusable layout tables return an explicit recovery action.")
 async def get_sec_filing_table(ticker: str, table_index: int, filing_type: str = "10-K", document_url: str | None = None, max_rows: int = 30) -> str:
-    resolved_doc_url = document_url or await _resolve_latest_sec_doc_url(ticker, filing_type)
-    return await get_filing_table(ticker, str(resolved_doc_url), table_index, max_rows)
+    if document_url:
+        return await get_filing_table(ticker, document_url, table_index, max_rows)
+    url, warnings, failure = await _latest_filing_document("get_sec_filing_table", ticker, filing_type)
+    return failure if url is None else _with_filing_warnings(await get_filing_table(ticker, url, table_index, max_rows), warnings)
 
 
 # ---------------------------------------------------------------------------

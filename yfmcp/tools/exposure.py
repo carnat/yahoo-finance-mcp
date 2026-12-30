@@ -697,6 +697,31 @@ def _contextual_entity_excerpt(value: object, entity: str, *, max_len: int = 240
     return excerpt if _EXPOSURE_RELATIONSHIP_RE.search(excerpt) else ""
 
 
+def _failed_text_read(payload: dict) -> dict | None:
+    """The Worker's failedTextRead: why a filing text search (or a filing index) came back empty without the filing read.
+
+    SEC could not be read, the ticker or the filing does not exist, its text could not be fetched. None when the text was
+    read, so only then is an empty result a finding (4.2.4: a failed read was reported as NOT_FOUND).
+    """
+    error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+    code = _nn(payload.get("code"), error.get("code"))
+    if not isinstance(code, str) or not code or (isinstance(payload.get("matches"), list) and payload["matches"]):
+        return None
+    message = _nn(payload.get("message"), error.get("message"))
+    return {
+        "status": str(_nn(payload.get("status"), code)),
+        "code": code,
+        "message": message if isinstance(message, str) else None,
+        "retryable": _nn(payload.get("retryable"), error.get("retryable")) is True,
+        "warnings": payload["warnings"] if isinstance(payload.get("warnings"), list) else [],
+    }
+
+
+def _failed_read_fields(failed: dict) -> dict:
+    return {"status": failed["status"], "code": failed["code"], **({"message": failed["message"]} if failed["message"] else {}),
+            **({"retryable": True} if failed["retryable"] else {})}
+
+
 @yfinance_server.tool(name="extract_risk_factor_mentions", description="Extract concise risk-factor mentions for explicit terms from a filing.")
 async def extract_risk_factor_mentions(
     ticker: str,
@@ -720,6 +745,7 @@ async def _extract_risk_factor_mentions(
     matches: list[dict] = []
     rejected_noise_count = 0
     raw_match_count = 0
+    failed: dict | None = None
     for term in (terms or []):
         search = _safe_json_loads(await search_sec_filing_text(
             ticker=ticker,
@@ -728,6 +754,7 @@ async def _extract_risk_factor_mentions(
             filing_type=filing_type,
             accession_number=accession_number,
         ))
+        failed = failed or _failed_text_read(search)
         raw_match_count += int(search.get("matchCount") or 0)
         for m in (search.get("matches") if isinstance(search.get("matches"), list) else [])[:3]:
             if not isinstance(m, dict):
@@ -766,6 +793,8 @@ async def _extract_risk_factor_mentions(
         "rawMatchCount": raw_match_count,
         "rejectedNoiseCount": rejected_noise_count,
     }
+    if failed and raw_match_count == 0:
+        result.update(_failed_read_fields(failed), warnings=failed["warnings"])
     if str(detailLevel).lower() == "raw":
         result["rawTerms"] = terms or []
     return json.dumps(result)
@@ -855,6 +884,8 @@ async def _extract_customer_concentration(
             "scanCoverage": scan_coverage,
             "warnings": [{"code": "CUSTOMER_PERCENT_NOT_PARSED", "message": "Customer disclosures were found, but no customer percentage or no-major-customer statement was parsed.", "severity": "warning"}],
         })
+    elif failed := _failed_text_read(search):
+        result.update(_failed_read_fields(failed), warnings=failed["warnings"])
     else:
         result.update({"status": "NOT_FOUND", "scanCoverage": scan_coverage})
     if str(detailLevel).lower() == "raw":
@@ -1404,6 +1435,10 @@ async def extract_china_exposure(
                 shaped["excerptAvailable"] = True
                 risk_evidence.append(shaped)
 
+    # A filing that could not be read has no finding to report, in any of the blocks read from it (4.2.4).
+    index_failed = None if isinstance(idx.get("index"), dict) else _failed_text_read(idx)
+    risk_failed = _failed_text_read(risk_mentions)
+    manu_failed: dict | None = None
     if not manu_evidence:
         # Headings and table labels rarely name manufacturing locations; the filing text does (as extract_exposure's
         # operational scan reads it).
@@ -1411,6 +1446,7 @@ async def extract_china_exposure(
             ticker=ticker, search_terms=[_CHINA_PRESET["region"]], filing_type=filing_type, accession_number=accession_number,
             context_chars=800, return_tables=False,
         ))
+        manu_failed = _failed_text_read(china_text)
         for m in china_text["matches"] if isinstance(china_text.get("matches"), list) else []:
             if not isinstance(m, dict):
                 continue
@@ -1421,6 +1457,11 @@ async def extract_china_exposure(
             manu_evidence.append({"source": "text", "term": term, "sectionHeading": m.get("sectionHeading"), "excerpt": excerpt, "excerptAvailable": True})
             if len(manu_evidence) >= 5:
                 break
+
+    read_failed = index_failed or manu_failed or risk_failed
+
+    def _block_status(evidence: list, failed: dict | None) -> str:
+        return "FOUND" if evidence else failed["status"] if failed else "NOT_FOUND"
 
     non_revenue_found = bool(entity_evidence or bank_evidence or manu_evidence or risk_evidence)
     revenue_matches = revenue["matches"] if isinstance(revenue.get("matches"), list) else []
@@ -1433,6 +1474,8 @@ async def extract_china_exposure(
         overall = explicit_revenue_status
     elif revenue_read_failed:
         overall = "PROVIDER_ERROR"
+    elif read_failed:
+        overall = read_failed["status"]
     elif revenue_status_text == "NOT_DISCLOSED":
         overall = "NOT_DISCLOSED"
     elif revenue_status_text == "CONFLICTING":
@@ -1456,12 +1499,13 @@ async def extract_china_exposure(
             "confidence": "HIGH" if revenue_status == "FOUND" else (explicit_revenue_status or ("NOT_DISCLOSED" if revenue_status_text == "NOT_DISCLOSED" else "LOW")),
             "evidence": _nn(first_revenue.get("evidence"), []),
         },
-        "manufacturingExposure": {"status": "FOUND" if manu_evidence else "NOT_FOUND", "confidence": "MEDIUM", "evidence": manu_evidence, "rejectedNoiseCount": manu_rejected},
-        "entityExposure": {"status": "FOUND" if entity_evidence else "NOT_FOUND", "entities": entity_terms if entity_evidence else [], "confidence": "MEDIUM", "evidence": entity_evidence, "rejectedNoiseCount": entity_rejected},
-        "bankExposure": {"status": "FOUND" if bank_evidence else "NOT_FOUND", "entities": bank_terms if bank_evidence else [], "confidence": "MEDIUM", "evidence": bank_evidence, "rejectedNoiseCount": bank_rejected},
-        "riskFactorExposure": {"status": "FOUND" if risk_evidence else "NOT_FOUND", "confidence": "MEDIUM", "evidence": risk_evidence},
+        "manufacturingExposure": {"status": _block_status(manu_evidence, manu_failed), "confidence": "MEDIUM", "evidence": manu_evidence, "rejectedNoiseCount": manu_rejected},
+        "entityExposure": {"status": _block_status(entity_evidence, index_failed), "entities": entity_terms if entity_evidence else [], "confidence": "MEDIUM", "evidence": entity_evidence, "rejectedNoiseCount": entity_rejected},
+        "bankExposure": {"status": _block_status(bank_evidence, index_failed), "entities": bank_terms if bank_evidence else [], "confidence": "MEDIUM", "evidence": bank_evidence, "rejectedNoiseCount": bank_rejected},
+        "riskFactorExposure": {"status": _block_status(risk_evidence, risk_failed), "confidence": "MEDIUM", "evidence": risk_evidence},
         "overallStatus": overall,
-        "code": explicit_revenue_status or ((revenue["code"] if isinstance(revenue.get("code"), str) else "PROVIDER_ERROR") if revenue_read_failed else None),
+        "code": explicit_revenue_status or ((revenue["code"] if isinstance(revenue.get("code"), str) else "PROVIDER_ERROR") if revenue_read_failed
+                                            else read_failed["code"] if read_failed and overall == read_failed["status"] else None),
         "warnings": revenue_warnings,
     }
     if str(detailLevel).lower() == "raw":
@@ -1599,7 +1643,11 @@ async def extract_exposure(
     }
 
     # Operational scan via existing search
-    ops_matches = _safe_json_loads(ops_raw).get("matches") or []
+    # The operational scan, the entity scan and the risk scan read the same filing text: one that could not be read is no
+    # finding (4.2.4).
+    ops_payload = _safe_json_loads(ops_raw)
+    text_failed = _failed_text_read(ops_payload)
+    ops_matches = ops_payload.get("matches") or []
 
     ops_evidence: list[dict] = []
     found_op_terms: set[str] = set()
@@ -1627,7 +1675,7 @@ async def extract_exposure(
             break
 
     operational_exposure = {
-        "status": "FOUND" if ops_evidence else "NOT_FOUND",
+        "status": "FOUND" if ops_evidence else text_failed["status"] if text_failed else "NOT_FOUND",
         "terms": list(found_op_terms),
         "evidence": ops_evidence,
         "rejectedNoiseCount": rejected_ops_noise,
@@ -1635,7 +1683,8 @@ async def extract_exposure(
 
     # Entity scan (China only)
     if is_china:
-        ent_matches = _safe_json_loads(ent_raw).get("matches") or []
+        ent_payload = _safe_json_loads(ent_raw)
+        ent_matches = ent_payload.get("matches") or []
         found_entities: set[str] = set()
         ent_evidence: list[dict] = []
         rejected_entity_noise = 0
@@ -1662,7 +1711,7 @@ async def extract_exposure(
             if len(ent_evidence) >= 5:
                 break
         entity_exposure = {
-            "status": "FOUND" if ent_evidence else "NOT_FOUND",
+            "status": "FOUND" if ent_evidence else (_failed_text_read(ent_payload) or {"status": "NOT_FOUND"})["status"],
             "entities": list(found_entities),
             "evidence": ent_evidence,
             "rejectedNoiseCount": rejected_entity_noise,
@@ -1672,7 +1721,8 @@ async def extract_exposure(
 
     # Risk factor scan
     if include_risk_factors:
-        risk_matches = _safe_json_loads(risk_raw).get("matches") or []
+        risk_payload = _safe_json_loads(risk_raw)
+        risk_matches = risk_payload.get("matches") or []
         risk_evidence = []
         for m in risk_matches[:5]:
             if not isinstance(m, dict):
@@ -1688,7 +1738,7 @@ async def extract_exposure(
                     "section": str(m.get("sectionHeading") or "Risk Factors"),
                 })
         risk_factor_exposure = {
-            "status": "FOUND" if risk_evidence else "NOT_FOUND",
+            "status": "FOUND" if risk_evidence else (_failed_text_read(risk_payload) or {"status": "NOT_FOUND"})["status"],
             "mentionCount": len(risk_matches),
             "evidence": risk_evidence,
         }
@@ -1703,6 +1753,8 @@ async def extract_exposure(
         overall_status = "FOUND_NON_REVENUE_EXPOSURE"
     elif explicit_revenue_status:
         overall_status = explicit_revenue_status
+    elif text_failed:
+        overall_status = text_failed["status"]
     elif rev_status == "NOT_DISCLOSED":
         overall_status = "NOT_DISCLOSED"
     else:
@@ -1720,7 +1772,7 @@ async def extract_exposure(
         "entityExposure": entity_exposure,
         "riskFactorExposure": risk_factor_exposure,
         "overallStatus": overall_status,
-        "code": explicit_revenue_status,
+        "code": explicit_revenue_status or (text_failed["code"] if text_failed and overall_status == text_failed["status"] else None),
         # The revenue extraction's warnings, after this tool's own, as in the Worker.
         "warnings": [*warnings, *geo_warnings],
     })

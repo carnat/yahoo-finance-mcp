@@ -1180,6 +1180,34 @@ export async function extractRevenueExposure(
   });
 }
 
+type FailedTextRead = { status: string; code: string; message: string | null; retryable: boolean; warnings: unknown[] };
+
+/**
+ * Why a filing text search (or a filing index) came back empty without the filing having been read: SEC could not be
+ * read, the ticker or the filing does not exist, its text could not be fetched. Null when the text was read, so only then
+ * is an empty result a finding (4.2.4: a failed read was reported as NOT_FOUND).
+ */
+export function failedTextRead(payload: Record<string, unknown>): FailedTextRead | null {
+  const error = payload.error && typeof payload.error === "object" ? payload.error as Record<string, unknown> : {};
+  const code = payload.code ?? error.code;
+  if (typeof code !== "string" || !code || (Array.isArray(payload.matches) && payload.matches.length > 0)) return null;
+  const message = payload.message ?? error.message;
+  return {
+    status: String(payload.status ?? code),
+    code,
+    message: typeof message === "string" ? message : null,
+    retryable: (payload.retryable ?? error.retryable) === true,
+    warnings: Array.isArray(payload.warnings) ? payload.warnings : [],
+  };
+}
+
+const failedReadFields = (failed: FailedTextRead): Record<string, unknown> => ({
+  status: failed.status,
+  code: failed.code,
+  ...(failed.message ? { message: failed.message } : {}),
+  ...(failed.retryable ? { retryable: true } : {}),
+});
+
 export async function extractRiskFactorMentions(
   ticker: string,
   terms: string[],
@@ -1193,8 +1221,10 @@ export async function extractRiskFactorMentions(
   let rawMatchCount = 0;
   let rejectedNoiseCount = 0;
   const warnings: Record<string, unknown>[] = [];
+  let failed: FailedTextRead | null = null;
   for (const term of terms ?? []) {
     const search = parseObjectJson(await searchFilingText(ticker, [term], "Risk Factors", filingType, accessionNumber, 1200, false));
+    failed ??= failedTextRead(search);
     rawMatchCount += Number(search.matchCount ?? 0);
     const list = Array.isArray(search.matches) ? search.matches : [];
     for (const row of list.slice(0, 3)) {
@@ -1248,6 +1278,7 @@ export async function extractRiskFactorMentions(
     rejectedNoiseCount,
     warnings,
   };
+  if (failed && rawMatchCount === 0) Object.assign(out, failedReadFields(failed), { warnings: failed.warnings });
   if (String(detailLevel).toLowerCase() === "raw") out.rawTerms = terms ?? [];
   return JSON.stringify(out);
 }
@@ -1338,7 +1369,9 @@ export async function extractCustomerConcentration(
       warnings: [{ code: "CUSTOMER_PERCENT_NOT_PARSED", message: "Customer disclosures were found, but no customer percentage or no-major-customer statement was parsed.", severity: "warning" }],
     });
   } else {
-    Object.assign(out, { status: "NOT_FOUND", scanCoverage });
+    const failed = failedTextRead(search);
+    if (failed) Object.assign(out, failedReadFields(failed), { warnings: failed.warnings });
+    else Object.assign(out, { status: "NOT_FOUND", scanCoverage });
   }
   if (String(detailLevel).toLowerCase() === "raw") out.rawMatchCount = matchCount;
   return JSON.stringify(out);
@@ -1761,10 +1794,14 @@ export async function extractChinaExposure(
   const entityEvidence = entityCollected.evidence;
   const bankEvidence = bankCollected.evidence;
   const manuEvidence = manuCollected.evidence;
+  // A filing that could not be read has no finding to report, in any of the blocks read from it (4.2.4).
+  const indexFailed = idx.index && typeof idx.index === "object" ? null : failedTextRead(idx);
+  let manuFailed: FailedTextRead | null = null;
   if (manuEvidence.length === 0) {
     // Headings and table labels rarely name manufacturing locations; the
     // filing text does (as extract_exposure's operational scan reads it).
     const chinaText = parseObjectJson(await searchFilingText(ticker, [CHINA_PRESET.region], null, filingType, accessionNumber, 800, false));
+    manuFailed = failedTextRead(chinaText);
     for (const m of Array.isArray(chinaText.matches) ? chinaText.matches as Record<string, unknown>[] : []) {
       const excerpt = readableExposureExcerpt(m?.contextText ?? "", [CHINA_PRESET.region], 240, 3);
       const term = excerpt ? manuTerms.find((t) => excerpt.toLowerCase().includes(t)) : undefined;
@@ -1787,6 +1824,8 @@ export async function extractChinaExposure(
       }
     }
   }
+  const riskFailed = failedTextRead(riskMentions);
+  const blockStatus = (evidence: unknown[], failed: FailedTextRead | null): string => (evidence.length > 0 ? "FOUND" : failed ? failed.status : "NOT_FOUND");
   const nonRevenueFound = entityEvidence.length > 0 || bankEvidence.length > 0 || manuEvidence.length > 0 || riskEvidence.length > 0;
   const revStatus = String(revenue.status ?? "NOT_FOUND");
   const revFound = revStatus === "FOUND_REVENUE_EXPOSURE";
@@ -1797,6 +1836,7 @@ export async function extractChinaExposure(
 
   // A revenue read that failed (SEC_READ_FAILED, SEC_LOOKUP_UNAVAILABLE) is not a missing exposure (2.5.18).
   const revenueReadFailed = revStatus === "PROVIDER_ERROR";
+  const readFailed = indexFailed ?? manuFailed ?? riskFailed;
   const overallStatus = revFound
     ? "FOUND_REVENUE_EXPOSURE"
     : nonRevenueFound
@@ -1805,6 +1845,8 @@ export async function extractChinaExposure(
         ? explicitRevenueStatus
       : revenueReadFailed
         ? "PROVIDER_ERROR"
+      : readFailed
+        ? readFailed.status
       : revStatus === "NOT_DISCLOSED"
         ? "NOT_DISCLOSED"
         : revStatus === "CONFLICTING"
@@ -1827,12 +1869,12 @@ export async function extractChinaExposure(
       confidence: revFound ? "HIGH" : (explicitRevenueStatus ? explicitRevenueStatus : (revStatus === "NOT_DISCLOSED" ? "NOT_DISCLOSED" : "LOW")),
       evidence: firstRevenue.evidence ?? [],
     },
-    manufacturingExposure: { status: manuEvidence.length > 0 ? "FOUND" : "NOT_FOUND", confidence: "MEDIUM", evidence: manuEvidence, rejectedNoiseCount: manuCollected.rejectedNoiseCount },
-    entityExposure: { status: entityEvidence.length > 0 ? "FOUND" : "NOT_FOUND", entities: entityEvidence.length > 0 ? entityTerms : [], confidence: "MEDIUM", evidence: entityEvidence, rejectedNoiseCount: entityCollected.rejectedNoiseCount },
-    bankExposure: { status: bankEvidence.length > 0 ? "FOUND" : "NOT_FOUND", entities: bankEvidence.length > 0 ? bankTerms : [], confidence: "MEDIUM", evidence: bankEvidence, rejectedNoiseCount: bankCollected.rejectedNoiseCount },
-    riskFactorExposure: { status: riskEvidence.length > 0 ? "FOUND" : "NOT_FOUND", confidence: "MEDIUM", evidence: riskEvidence },
+    manufacturingExposure: { status: blockStatus(manuEvidence, manuFailed), confidence: "MEDIUM", evidence: manuEvidence, rejectedNoiseCount: manuCollected.rejectedNoiseCount },
+    entityExposure: { status: blockStatus(entityEvidence, indexFailed), entities: entityEvidence.length > 0 ? entityTerms : [], confidence: "MEDIUM", evidence: entityEvidence, rejectedNoiseCount: entityCollected.rejectedNoiseCount },
+    bankExposure: { status: blockStatus(bankEvidence, indexFailed), entities: bankEvidence.length > 0 ? bankTerms : [], confidence: "MEDIUM", evidence: bankEvidence, rejectedNoiseCount: bankCollected.rejectedNoiseCount },
+    riskFactorExposure: { status: blockStatus(riskEvidence, riskFailed), confidence: "MEDIUM", evidence: riskEvidence },
     overallStatus,
-    code: explicitRevenueStatus ?? (revenueReadFailed ? (typeof revenue.code === "string" ? revenue.code : "PROVIDER_ERROR") : null),
+    code: explicitRevenueStatus ?? (revenueReadFailed ? (typeof revenue.code === "string" ? revenue.code : "PROVIDER_ERROR") : overallStatus === readFailed?.status ? readFailed.code : null),
     warnings: Array.isArray(revenue.warnings) ? revenue.warnings : [],
   };
   if (String(detailLevel).toLowerCase() === "raw") out.rawContext = { filingIndex: idx };
@@ -1983,13 +2025,14 @@ function operationalExposureSection(operationalResult: PromiseSettledResult<stri
     if (opsEvidence.length >= 5) break;
   }
 
+  const failed = failedTextRead(opsRaw);
   const operationalExposure: Record<string, unknown> = {
-    status: opsEvidence.length > 0 ? "FOUND" : "NOT_FOUND",
+    status: opsEvidence.length > 0 ? "FOUND" : failed ? failed.status : "NOT_FOUND",
     terms: Array.from(foundOpTerms),
     evidence: opsEvidence,
     rejectedNoiseCount: rejectedOpsNoise,
   };
-  return { operationalExposure, opsEvidence };
+  return { operationalExposure, opsEvidence, failed };
 }
 
 /** Named China entities found in the filing text (China topics only). */
@@ -2026,7 +2069,7 @@ function entityExposureSection(isChina: boolean, entityResult: PromiseSettledRes
       if (entEvidence.length >= 5) break;
     }
     entityExposure = {
-      status: entEvidence.length > 0 ? "FOUND" : "NOT_FOUND",
+      status: entEvidence.length > 0 ? "FOUND" : failedTextRead(entRaw)?.status ?? "NOT_FOUND",
       entities: Array.from(foundEntities),
       evidence: entEvidence,
       rejectedNoiseCount: rejectedEntityNoise,
@@ -2058,7 +2101,7 @@ function riskFactorExposureSection(includeRiskFactors: boolean, riskResult: Prom
       .filter((m) => m.excerpt.length > 0)
       .slice(0, 5);
     riskFactorExposure = {
-      status: riskEvidence.length > 0 ? "FOUND" : "NOT_FOUND",
+      status: riskEvidence.length > 0 ? "FOUND" : failedTextRead(riskRaw)?.status ?? "NOT_FOUND",
       mentionCount: riskMatches.length,
       evidence: riskEvidence,
     };
@@ -2124,7 +2167,8 @@ export async function extractExposure(
   const { revenueExposure, revStatus, explicitRevenueStatus, revenueWarnings } = revenueExposureSection(
     revenueResult, idx, topic, topicLower, synonymEntry != null, { filingType, filingDate, accessionNumber, documentUrl },
   );
-  const { operationalExposure, opsEvidence } = operationalExposureSection(operationalResult, topicLower);
+  // The operational scan, the entity scan and the risk scan read the same filing text: one that could not be read is no finding (4.2.4).
+  const { operationalExposure, opsEvidence, failed: textFailed } = operationalExposureSection(operationalResult, topicLower);
   const entityExposure = entityExposureSection(isChina, entityResult);
   const riskFactorExposure = riskFactorExposureSection(includeRiskFactors, riskResult, topicLower);
 
@@ -2140,6 +2184,8 @@ export async function extractExposure(
     overallStatus = "FOUND_NON_REVENUE_EXPOSURE";
   } else if (explicitRevenueStatus) {
     overallStatus = explicitRevenueStatus;
+  } else if (textFailed) {
+    overallStatus = textFailed.status;
   } else if (revStatus === "NOT_DISCLOSED") {
     overallStatus = "NOT_DISCLOSED";
   } else {
@@ -2167,7 +2213,7 @@ export async function extractExposure(
     entityExposure,
     riskFactorExposure,
     overallStatus,
-    code: explicitRevenueStatus,
+    code: explicitRevenueStatus ?? (textFailed && overallStatus === textFailed.status ? textFailed.code : null),
     warnings,
   });
 }

@@ -61,6 +61,7 @@ sys.path.insert(0, str(ROOT))
 
 
 import server as srv  # noqa: E402
+from yfmcp.clients import edgar as edgar_client  # noqa: E402
 from yfmcp.tools import sec as sec_tools  # noqa: E402
 from scripts.source_text import definition_source  # noqa: E402
 from yfmcp.clients.edgar import EdgarError  # noqa: E402
@@ -516,6 +517,10 @@ def _python(name: str) -> dict:
 
     async def submissions(_ticker: str) -> tuple[str | None, dict | None]:
         cik = CIK if ticker == TICKER else None
+        # The real lookup records why it came back empty; callers read it to tell a failed read from an unknown ticker.
+        faults = case.get("faults", {})
+        edgar_client._EDGAR_LOOKUP_FAILURE[ticker.upper()] = (
+            "TICKER_INDEX" if cik is None and TICKERS_URL in faults else "SUBMISSIONS" if cik and SUBMISSIONS in faults else None)
         return cik, (case["routes"].get(SUBMISSIONS) if cik else None)
 
     async def tickers() -> dict[str, int]:
@@ -840,7 +845,7 @@ _GEO_EXPECTED: dict[str, dict[str, tuple[str, str | None]]] = {
     "pinned_fallback_no_doc": {"get_filing_data": ("EXTRACTION_FAILED", "FILING_TEXT_NOT_AVAILABLE"), "extract_geographic_revenue": ("EXTRACTION_FAILED", "FILING_TEXT_NOT_AVAILABLE"), "extract_revenue_exposure": ("EXTRACTION_FAILED", "FILING_TEXT_NOT_AVAILABLE"), "extract_china_exposure": ("EXTRACTION_FAILED", "EXTRACTION_FAILED")},
     "pinned_fallback_doc": {"get_filing_data": ("FOUND", None), "extract_geographic_revenue": ("FOUND", None), "extract_revenue_exposure": ("FOUND_REVENUE_EXPOSURE", None), "extract_china_exposure": ("FOUND_REVENUE_EXPOSURE", None)},
     "lookup_unavailable": {"get_filing_data": ("PROVIDER_ERROR", "SEC_LOOKUP_UNAVAILABLE"), "extract_geographic_revenue": ("PROVIDER_ERROR", "SEC_LOOKUP_UNAVAILABLE"), "extract_revenue_exposure": ("PROVIDER_ERROR", "SEC_LOOKUP_UNAVAILABLE"), "extract_china_exposure": ("PROVIDER_ERROR", "SEC_LOOKUP_UNAVAILABLE")},
-    "no_registrant": {"get_filing_data": ("SEC_FACT_NOT_AVAILABLE", "NO_SEC_REGISTRANT"), "extract_geographic_revenue": ("SEC_FACT_NOT_AVAILABLE", "NO_SEC_REGISTRANT"), "extract_revenue_exposure": ("NOT_FOUND", "NO_SEC_REGISTRANT"), "extract_china_exposure": ("NOT_FOUND", None)},
+    "no_registrant": {"get_filing_data": ("SEC_FACT_NOT_AVAILABLE", "NO_SEC_REGISTRANT"), "extract_geographic_revenue": ("SEC_FACT_NOT_AVAILABLE", "NO_SEC_REGISTRANT"), "extract_revenue_exposure": ("NOT_FOUND", "NO_SEC_REGISTRANT"), "extract_china_exposure": ("TICKER_NOT_FOUND", "TICKER_NOT_FOUND")},
 }
 _GEO_KEYS = ["ticker", "factType", "region", "period", "rawValue", "rawDenominator", "unit", "unitScale", "unitScaleSource", "value", "denominator", "valueRatio", "valuePct",
              "extractionMethod", "source", "confidence", "filingType", "filingDate", "accessionNumber", "documentUrl", "indexUrl", "primaryDocumentUrl",
