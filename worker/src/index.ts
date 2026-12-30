@@ -63,6 +63,10 @@ export interface Env {
   OAUTH_FULL_ACCESS_USERS?: string;
   /** Sign-in (4.1.0): which outside provider signs people in. */
   OAUTH_UPSTREAM?: string;
+  /** Hosts a self-registered app may have access sent to; unset means Claude and ChatGPT. */
+  OAUTH_REDIRECT_HOSTS?: string;
+  /** "off" refuses new app registrations; registered apps keep working. */
+  OAUTH_CLIENT_REGISTRATION?: string;
   ACCESS_TEAM_DOMAIN?: string;
   ACCESS_CLIENT_ID?: string;
   ACCESS_CLIENT_SECRET?: string;

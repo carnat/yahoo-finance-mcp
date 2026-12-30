@@ -130,6 +130,9 @@ jobs:
       - name: Worker per-person access key (store, limits, provider flag, telemetry keyId) tests
         run: python scripts/test_worker_access_keys.py -v
 
+      - name: Worker sign-in (OAuth flow, allowlist, limits, previews) tests
+        run: python scripts/test_worker_oauth.py -v
+
       - name: Access key admin script tests (fake wrangler runner)
         run: python scripts/test_manage_access_keys.py -v
 

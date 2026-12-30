@@ -279,6 +279,33 @@ r.hard.callbackLimited = await send(LENV, "/oauth/callback?code=x&state=y", { he
 r.hard.signinKeys = signin.calls;
 r.hard.regWithBrokenLimiter = await send({ ...AENV, SIGNIN_LIMITER: throwingLimiter }, "/oauth/register", { method: "POST", headers: ipHeaders, body: regBody });
 
+// Registration: one network, one limit; allowed redirect hosts; a size cap; the off switch.
+r.reg = {};
+r.reg.networks = ["203.0.113.7", "2001:db8:1:2:3:4:5:6", "2001:0DB8:1:2::9", "2001:db8:1:3::9", "::ffff:203.0.113.7", "::1", "nonsense", null]
+  .map((v) => mod.clientNetwork(v));
+const perKey = new Map();
+const v6Limiter = { async limit({ key }) { perKey.set(key, (perKey.get(key) ?? 0) + 1); return { success: perKey.get(key) <= 2 }; } };
+r.reg.v6 = [];
+for (const last of ["1", "2", "3", "ffff"]) {
+  const res = await send({ ...AENV, SIGNIN_LIMITER: v6Limiter }, "/oauth/register", { method: "POST",
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": `2001:db8:1:2::${last}` }, body: regBody });
+  r.reg.v6.push(res.status);
+}
+const register = (env, meta) => send(env, "/oauth/register", { method: "POST", headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ client_name: "x", token_endpoint_auth_method: "none", ...meta }) });
+const writesBefore = kv.store.size;
+r.reg.stranger = await register(AENV, { redirect_uris: ["https://collector.example/cb"] });
+r.reg.mixed = await register(AENV, { redirect_uris: [CLIENT_REDIRECT, "https://collector.example/cb"] });
+r.reg.lookalike = await register(AENV, { redirect_uris: ["https://claude.ai.collector.example/cb"] });
+r.reg.large = await register(AENV, { redirect_uris: [CLIENT_REDIRECT], contacts: ["x".repeat(20000)] });
+r.reg.off = await register({ ...AENV, OAUTH_CLIENT_REGISTRATION: "off" }, { redirect_uris: [CLIENT_REDIRECT] });
+r.reg.refusedWrites = kv.store.size - writesBefore;
+r.reg.offExistingClient = (await authorize("dave", "approve", { ...AENV, OAUTH_CLIENT_REGISTRATION: "off" })).token?.status;
+r.reg.loopback = await register(AENV, { redirect_uris: ["http://127.0.0.1:33418/callback"] });
+r.reg.chatgpt = await register(AENV, { redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"] });
+r.reg.configured = await register({ ...AENV, OAUTH_REDIRECT_HOSTS: "collector.example" }, { redirect_uris: ["https://collector.example/cb"] });
+r.reg.malformed = await send(AENV, "/oauth/register", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{" });
+
 // Signed-in callers: per-minute limiter, then the USAGE counter when bound.
 const carolToken = r.access.carol.token?.json?.access_token;
 const caller = fakeLimiter(1);
@@ -356,7 +383,8 @@ def _run() -> dict:
             'export * as oauth from "../src/oauth.ts";\n'
             'export * as upstreams from "../src/oauth-upstreams.ts";\n'
             'export * as accessKeys from "../src/access-keys.ts";\n'
-            'export { isExpiredPreview } from "../src/index.ts";\n',
+            'export { isExpiredPreview } from "../src/index.ts";\n'
+            'export { clientNetwork } from "../src/rate-limit.ts";\n',
             encoding="utf-8",
         )
         bundle = tmp_path / "worker.mjs"
@@ -560,6 +588,30 @@ class TestWorkerSignIn(unittest.TestCase):
         self.assertEqual(h["callbackLimited"]["status"], 429)
         self.assertEqual(set(h["signinKeys"]), {"signin:203.0.113.7"})
         self.assertEqual(h["regWithBrokenLimiter"]["status"], 201)
+
+    # ── Client registration ────────────────────────────────────────────────
+
+    def test_one_network_shares_one_sign_in_limit(self):
+        self.assertEqual(self.r["reg"]["networks"], [
+            "203.0.113.7", "2001:db8:1:2::/64", "2001:db8:1:2::/64", "2001:db8:1:3::/64", "203.0.113.7",
+            "0:0:0:0::/64", "unknown", "unknown"])
+        self.assertEqual(self.r["reg"]["v6"], [201, 201, 429, 429])
+
+    def test_registration_sends_access_only_to_allowed_hosts(self):
+        reg = self.r["reg"]
+        for name in ("stranger", "mixed", "lookalike"):
+            self.assertEqual(reg[name]["status"], 400, name)
+            self.assertEqual(reg[name]["json"]["error"], "invalid_redirect_uri", name)
+        for name in ("loopback", "chatgpt", "configured"):
+            self.assertEqual(reg[name]["status"], 201, name)
+        self.assertEqual(reg["malformed"]["status"], 400)
+
+    def test_registration_size_cap_and_off_switch(self):
+        reg = self.r["reg"]
+        self.assertEqual(reg["large"]["status"], 413)
+        self.assertEqual(reg["off"]["status"], 403)
+        self.assertEqual(reg["refusedWrites"], 0)
+        self.assertEqual(reg["offExistingClient"], 200)
 
     def test_signed_in_callers_are_limited_per_minute_and_per_day(self):
         h = self.r["hard"]

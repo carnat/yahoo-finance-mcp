@@ -34,7 +34,7 @@ import {
 } from "@cloudflare/workers-oauth-provider";
 import { timingSafeEqual } from "./auth.js";
 import { ACCESS_KEY_SHAPE, usageCounterFor } from "./access-keys.js";
-import { RATE_LIMIT_RETRY_AFTER_SECONDS, overRateLimit } from "./rate-limit.js";
+import { RATE_LIMIT_RETRY_AFTER_SECONDS, clientNetwork, overRateLimit } from "./rate-limit.js";
 import type { CallerIdentity } from "./auth.js";
 
 // ── Configuration ──────────────────────────────────────────────────────────
@@ -249,10 +249,72 @@ function providerFor(origin: string, serve: ServeMcp): OAuthProvider<Env> {
 export async function handleOAuth(request: Request, env: Env, ctx: ExecutionContext, serve: ServeMcp): Promise<Response> {
   const url = new URL(request.url);
   if (url.pathname === REGISTER_PATH || url.pathname === AUTHORIZE_PATH || url.pathname === CALLBACK_PATH) {
-    const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-    if (await overRateLimit(env, "SIGNIN_LIMITER", `signin:${ip}`)) return tooManyRequests(url.pathname);
+    const network = clientNetwork(request.headers.get("CF-Connecting-IP"));
+    if (await overRateLimit(env, "SIGNIN_LIMITER", `signin:${network}`)) return tooManyRequests(url.pathname);
+  }
+  if (url.pathname === REGISTER_PATH && request.method === "POST") {
+    const checked = await checkRegistration(request, env);
+    if (checked instanceof Response) return checked;
+    request = checked;
   }
   return providerFor(url.origin.toLowerCase(), serve).fetch(request, env, ctx);
+}
+
+// ── Client registration ────────────────────────────────────────────────────
+
+/** Where an app that registers itself may have access sent, besides the person's own computer. */
+const DEFAULT_REDIRECT_HOSTS = "claude.ai claude.com chatgpt.com";
+/** Largest registration accepted. Real ones are under 2 KB, and each accepted one is stored for 90 days. */
+const MAX_REGISTRATION_BYTES = 16_384;
+
+function registrationRefused(status: number, error: string, description: string): Response {
+  return new Response(JSON.stringify({ error, error_description: description }), {
+    status,
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
+}
+
+/** The first redirect URI outside the allowed hosts, or null. App schemes pass: the library never sends a code to one. */
+export function refusedRedirectUri(redirectUris: unknown, allowedHosts: Set<string>): string | null {
+  if (!Array.isArray(redirectUris)) return null;
+  for (const uri of redirectUris) {
+    let url: URL;
+    try {
+      url = new URL(String(uri));
+    } catch {
+      continue; // The library refuses it with its own message.
+    }
+    if (url.protocol === "https:" && !allowedHosts.has(url.hostname.toLowerCase())) return String(uri);
+  }
+  return null;
+}
+
+/**
+ * The checks a registration passes before the library sees it: refuse it when `OAUTH_CLIENT_REGISTRATION` is "off" (for
+ * once every app is connected; registered apps keep working), when it is larger
+ * than MAX_REGISTRATION_BYTES, or when it would send access to a host outside
+ * `OAUTH_REDIRECT_HOSTS`. Returns the request to pass on, its body read once.
+ */
+async function checkRegistration(request: Request, env: Env): Promise<Request | Response> {
+  if (typeof env.OAUTH_CLIENT_REGISTRATION === "string" && env.OAUTH_CLIENT_REGISTRATION.trim().toLowerCase() === "off") {
+    return registrationRefused(403, "access_denied", "This server is not accepting new apps.");
+  }
+  const tooLarge = () => registrationRefused(413, "invalid_client_metadata", `A registration may be at most ${MAX_REGISTRATION_BYTES} bytes.`);
+  if (Number(request.headers.get("Content-Length")) > MAX_REGISTRATION_BYTES) return tooLarge();
+  const text = await request.text();
+  if (new TextEncoder().encode(text).length > MAX_REGISTRATION_BYTES) return tooLarge();
+  let redirectUris: unknown;
+  try {
+    redirectUris = (JSON.parse(text) as { redirect_uris?: unknown } | null)?.redirect_uris;
+  } catch {
+    redirectUris = undefined; // The library answers malformed JSON.
+  }
+  const configured = parseUserList(env.OAUTH_REDIRECT_HOSTS);
+  const refused = refusedRedirectUri(redirectUris, configured.size > 0 ? configured : parseUserList(DEFAULT_REDIRECT_HOSTS));
+  if (refused !== null) {
+    return registrationRefused(400, "invalid_redirect_uri", "This server does not send access to that redirect address.");
+  }
+  return new Request(request.url, { method: "POST", headers: request.headers, body: text });
 }
 
 function tooManyRequests(pathname: string): Response {
