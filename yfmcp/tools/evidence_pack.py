@@ -31,6 +31,7 @@ from yfmcp.tools.fundamentals import (
     _curve_with_naming_read,
     _consensus_policy,
     _consensus_providers,
+    _observation_curve,
     _write_consensus_observation,
 )
 from yfmcp.tools.sec import _lookup_unavailable_message, list_sec_material_filings
@@ -159,7 +160,9 @@ async def build_valuation_evidence_pack(ticker: str, horizon_years: int = 5, per
     sha = _es.sha256_hex(body)
     key = _ev.evidence_cut_key(symbol, _ev.compact_timestamp(cutoff), sha)
     stored = _es.put_once(key, body, {"ticker": symbol, "sha256": sha, "serverVersion": SERVER_VERSION}) if persist is not False else {"status": "SKIPPED"}
-    observation = _write_consensus_observation(symbol, curve, cutoff) if persist is not False else {"status": "SKIPPED", "key": None}
+    kept = _observation_curve(curve, policy, lambda: _curve_with_naming_read(
+        _ev.build_consensus_curve(symbol, inputs, cutoff, _ev.DEFAULT_CONSENSUS_POLICY, naming, splits), naming_failed))
+    observation = _write_consensus_observation(symbol, kept, cutoff) if persist is not False else {"status": "SKIPPED", "key": None}
     return json.dumps({
         **document,
         "evidenceCut": {

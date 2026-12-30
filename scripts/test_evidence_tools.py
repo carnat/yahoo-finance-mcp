@@ -48,6 +48,7 @@ _ENTRY = """
 export { buildValuationEvidencePack, getConsensusForecastCurve, getEpsRevisions, getEvidenceCut, getEvidenceQuality, listEvidenceCuts } from "./src/evidence-pack.ts";
 export { getEvidenceStore, memoryEvidenceStore, setEvidenceBucket, setEvidenceStoreForTests } from "./src/evidence-store.ts";
 export { mcpSuccess, setWorkerEnv } from "./src/response.ts";
+export { withRequestFacts } from "./src/request-context.ts";
 """
 
 _HARNESS = r"""
@@ -95,6 +96,20 @@ m.setEvidenceStoreForTests(store);
 out.curve1 = JSON.parse(await m.getConsensusForecastCurve("ASTS"));
 out.curve2 = JSON.parse(await m.getConsensusForecastCurve("ASTS"));
 out.badHorizon = JSON.parse(await m.getConsensusForecastCurve("ASTS", 9));
+// The day's record uses the default settings, whoever writes it first.
+const today8601 = out.curve1.storage.consensusObservation.key.split("/").pop().replace(/\.json$/, "");
+m.setEvidenceStoreForTests(m.memoryEvidenceStore());
+out.customFirst = JSON.parse(await m.getConsensusForecastCurve("ASTS", 1, 50, 0));
+out.customStored = JSON.parse(await m.getConsensusForecastCurve("ASTS", 5, 3, 10, today8601));
+m.setEvidenceStoreForTests(m.memoryEvidenceStore());
+out.customPack = JSON.parse(await m.buildValuationEvidencePack("ASTS", 1));
+out.customPackStored = JSON.parse(await m.getConsensusForecastCurve("ASTS", 5, 3, 10, today8601));
+const limitedStore = m.memoryEvidenceStore();
+m.setEvidenceStoreForTests(limitedStore);
+out.limitedCaller = JSON.parse(await m.withRequestFacts({ authorizationHeaderPresent: true, credentialTransport: "header", paidProvidersAllowed: false },
+  () => m.getConsensusForecastCurve("ASTS"))).storage.consensusObservation;
+out.limitedKeys = [...limitedStore.objects.keys()].filter((k) => k.startsWith("consensus-history/"));
+m.setEvidenceStoreForTests(store);
 const observedOn = out.curve1.storage.consensusObservation.key.split("/").pop().replace(/\.json$/, "");
 out.storedObservation = JSON.parse(await m.getConsensusForecastCurve("ASTS", 5, 3, 10, observedOn));
 out.storedObservationLower = JSON.parse(await m.getConsensusForecastCurve("asts", 5, 3, 10, observedOn));
@@ -177,6 +192,17 @@ class _PackAssertions:
         self.assertEqual(self.out["badHorizon"]["code"], "INPUT_VALIDATION_ERROR")
         self.assertEqual(len(self.out["revisions"]["storedConsensusObservations"]["observationDates"]), 1)
 
+    def test_the_days_observation_never_takes_a_callers_settings(self) -> None:
+        asked, stored = self.out["customFirst"], self.out["customStored"]
+        self.assertEqual(asked["storage"]["consensusObservation"]["status"], "STORED")
+        self.assertEqual((asked["policy"]["horizonYears"], asked["policy"]["minAnalystCount"]), (1, 50))
+        default = self.out["curve1"]["policy"]
+        self.assertEqual(stored["policy"], default)
+        self.assertEqual(len(stored["periods"]), 6)
+        self.assertEqual(stored["periods"][0]["metrics"]["eps"]["coverage"], "PROVIDER_COVERED")
+        self.assertEqual(self.out["customPack"]["evidenceCut"]["consensusObservation"]["status"], "STORED")
+        self.assertEqual(self.out["customPackStored"]["policy"], default)
+
     def test_stored_observation_is_read_back_as_written(self) -> None:
         # 2.5.22 (F-006): observation_date returns the stored curve with a storage object, never a fresh fetch.
         written = self.out["curve1"]
@@ -256,6 +282,10 @@ class TestWorkerEvidenceTools(_PackAssertions, unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.out = _run_worker()
 
+    def test_a_caller_without_the_key_gated_providers_writes_no_observation(self) -> None:
+        self.assertEqual(self.out["limitedCaller"], {"status": "SKIPPED", "key": None})
+        self.assertEqual(self.out["limitedKeys"], [])
+
     def test_r2_listing_pages_through_and_keeps_the_newest(self) -> None:
         # 2.15.0 (BR-EVD-041): all 2,500 keys are read in pages of 1,000; the newest 3 come back, ascending.
         self.assertEqual(self.out["r2Paged"], {
@@ -323,6 +353,14 @@ def _python_outputs() -> dict:
             out["curve1"] = run(srv.get_consensus_forecast_curve("ASTS"))
             out["curve2"] = run(srv.get_consensus_forecast_curve("ASTS"))
             out["badHorizon"] = run(srv.get_consensus_forecast_curve("ASTS", horizon_years=9))
+            today8601 = out["curve1"]["storage"]["consensusObservation"]["key"].rsplit("/", 1)[-1].removesuffix(".json")
+            es.set_store_for_tests(es.MemoryStore())
+            out["customFirst"] = run(srv.get_consensus_forecast_curve("ASTS", horizon_years=1, min_analyst_count=50, conflict_tolerance_pct=0))
+            out["customStored"] = run(srv.get_consensus_forecast_curve("ASTS", observation_date=today8601))
+            es.set_store_for_tests(es.MemoryStore())
+            out["customPack"] = run(srv.build_valuation_evidence_pack("ASTS", horizon_years=1))
+            out["customPackStored"] = run(srv.get_consensus_forecast_curve("ASTS", observation_date=today8601))
+            es.set_store_for_tests(store)
             observed_on = out["curve1"]["storage"]["consensusObservation"]["key"].rsplit("/", 1)[-1].removesuffix(".json")
             out["storedObservation"] = run(srv.get_consensus_forecast_curve("ASTS", observation_date=observed_on))
             out["storedObservationLower"] = run(srv.get_consensus_forecast_curve("asts", observation_date=observed_on))
