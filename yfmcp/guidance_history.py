@@ -49,8 +49,12 @@ def unit_of(text: str) -> str | None:
 _ORDINAL = {"first": 1, "second": 2, "third": 3, "fourth": 4}
 _FY_RE = re.compile(r"\b(?:full[- ]year|fiscal(?: year)?|FY)\s*'?(20\d\d|\d\d)\b", _F)
 _YEAR_FIRST_RE = re.compile(r"\b(20\d\d)\s+(?:full[- ]year|annual)\b", _F)
-_ORDINAL_QUARTER_RE = re.compile(r"\b(first|second|third|fourth) quarter(?: of)?(?: fiscal)?(?: year)?\s*(20\d\d)?", _F)
-_Q_RE = re.compile(r"\bQ([1-4])\s*(?:of\s+)?(?:FY)?\s*'?(20\d\d)?\b", re.A)
+# A quarter carries its own year, two digits after "FY", "fiscal" or an apostrophe included: "fourth quarter FY27", "Q1 FY27",
+# "Q3'27". Without it CRM's Q4 and QCOM's Q1 guidance were labelled with the nearest full year, FY2027 (4.2.2).
+_ORDINAL_QUARTER_RE = re.compile(
+    r"\b(first|second|third|fourth)[- ]quarter(?: of)?(?:(?: fiscal)?(?: year)?\s*(?:FY\s*)?(20\d\d)|(?: fiscal(?: year)?\s*'?|\s*FY\s*'?|\s*')(\d\d)\b|(?: fiscal)?(?: year)?\s*)", _F)
+_Q_RE = re.compile(
+    r"\bQ([1-4])(?:\s*(?:of\s+)?(?:FY|fiscal(?: year)?)?\s*'?(20\d\d)|\s*(?:of\s+)?(?:(?:FY|fiscal(?: year)?)\s*'?|')(\d\d)|\s*(?:of\s+)?(?:FY)?\s*'?)\b", re.A)
 _HALF_WORD_RE = re.compile(r"\b(first|second)[- ]half(?: of)?(?: fiscal)?(?: year)?\s*'?(20\d\d)?\b", _F)
 _HALF_LEAD_RE = re.compile(r"\b([12])H\s?'?(20\d\d|\d\d)\b", re.A)
 _HALF_TRAIL_RE = re.compile(r"\bH([12])\s*'?(20\d\d|\d\d)?\b", re.A)
@@ -94,9 +98,9 @@ def guidance_target_period(context: str, anchor: int | None = None) -> dict:
     for m in _YEAR_FIRST_RE.finditer(context):
         add(m, _year4(m.group(1)), None, None)
     for m in _ORDINAL_QUARTER_RE.finditer(context):
-        add(m, _year4(m.group(2)), _ORDINAL[m.group(1).lower()], None)
+        add(m, _year4(m.group(2) or m.group(3)), _ORDINAL[m.group(1).lower()], None)
     for m in _Q_RE.finditer(context):
-        add(m, _year4(m.group(2)), int(m.group(1)), None)
+        add(m, _year4(m.group(2) or m.group(3)), int(m.group(1)), None)
     for m in _HALF_WORD_RE.finditer(context):
         add(m, _year4(m.group(2)), None, _ORDINAL[m.group(1).lower()])
     for m in _HALF_LEAD_RE.finditer(context):
