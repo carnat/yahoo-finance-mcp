@@ -178,6 +178,67 @@ def wait_for_worker_version(
     raise RuntimeError(f"Worker version verification failed after {attempts} attempts: {last_error}")
 
 
+# (method, url, headers, body) -> decoded JSON; replaced by canned responses in tests.
+ApiCall = Callable[[str, str, dict[str, str], "bytes | None"], dict[str, Any]]
+
+CLOUDFLARE_API = "https://api.cloudflare.com/client/v4"
+
+
+def cloudflare_api(method: str, url: str, headers: dict[str, str], body: bytes | None) -> dict[str, Any]:
+    request = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        # The URL holds the account id, so only the status is reported.
+        raise RuntimeError(f"Cloudflare API answered HTTP {exc.code}") from None
+    if not isinstance(payload, dict):
+        raise RuntimeError("Cloudflare API returned a non-object response")
+    return payload
+
+
+def set_preview_urls(
+    enabled: bool,
+    account_id: str,
+    api_token: str,
+    worker_name: str,
+    *,
+    api: ApiCall = cloudflare_api,
+) -> None:
+    """Turn preview URLs on or off for every version of the Worker, and check that it took effect.
+
+    Preview URLs are one switch per Worker, so it applies to every version. The workers.dev setting is kept
+    as it is.
+    """
+    if not re.fullmatch(r"[0-9a-f]{32}", account_id):
+        raise ValueError("CLOUDFLARE_ACCOUNT_ID must be 32 hexadecimal characters")
+    if not api_token:
+        raise ValueError("CLOUDFLARE_API_TOKEN is not set")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", worker_name):
+        raise ValueError("Worker name contains unsupported characters")
+    url = f"{CLOUDFLARE_API}/accounts/{account_id}/workers/scripts/{worker_name}/subdomain"
+    headers = {
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json",
+        "Cloudflare-Workers-Script-Api-Date": "2025-08-01",
+    }
+
+    def result(payload: dict[str, Any]) -> dict[str, Any]:
+        value = payload.get("result")
+        if payload.get("success") is not True or not isinstance(value, dict):
+            raise RuntimeError("Cloudflare API did not report success for the preview URL setting")
+        return value
+
+    workers_dev = result(api("GET", url, headers, None)).get("enabled")
+    if not isinstance(workers_dev, bool):
+        raise RuntimeError("Cloudflare API did not return the workers.dev setting")
+    body = json.dumps({"enabled": workers_dev, "previews_enabled": enabled}).encode("utf-8")
+    result(api("POST", url, headers, body))
+    after = result(api("GET", url, headers, None))
+    if after.get("previews_enabled") is not enabled or after.get("enabled") is not workers_dev:
+        raise RuntimeError("the preview URL setting did not take effect")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -198,6 +259,10 @@ def _parser() -> argparse.ArgumentParser:
     verify.add_argument("--attempts", type=int, default=18)
     verify.add_argument("--delay-seconds", type=float, default=5)
     verify.add_argument("--timeout", type=int, default=15)
+
+    previews = subparsers.add_parser("set-previews")
+    previews.add_argument("state", choices=("on", "off"))
+    previews.add_argument("--worker-name", required=True)
     return parser
 
 
@@ -213,6 +278,14 @@ def main() -> int:
             )
             append_github_outputs(args.github_output, version_id, preview_url)
             print(f"Uploaded Worker version {version_id} at {preview_url}")
+        elif args.command == "set-previews":
+            set_preview_urls(
+                args.state == "on",
+                os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip(),
+                os.environ.get("CLOUDFLARE_API_TOKEN", "").strip(),
+                args.worker_name,
+            )
+            print(f"Preview URLs are {args.state}")
         else:
             wait_for_worker_version(
                 args.health_url,

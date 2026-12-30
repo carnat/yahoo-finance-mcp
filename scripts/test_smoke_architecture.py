@@ -107,6 +107,43 @@ class TestSmokeArchitecture(unittest.TestCase):
         candidate = self._step_body("Verify candidate MCP contract canaries")
         self.assertIn("needs.upload_version.outputs.preview_url", candidate)
 
+    def test_preview_urls_are_open_only_during_the_candidate_checks(self) -> None:
+        opened = self.workflow.index("set-previews on")
+        self.assertLess(opened, self.workflow.index("npx wrangler versions upload"))
+        self.assertEqual(self.workflow.count("set-previews on"), 1)
+        close = re.search(r"(?ms)^  close_previews:\n(?P<body>.*?)(?=^  [a-z_]+:\n)", self.workflow)
+        self.assertIsNotNone(close, "no job closes the preview URLs")
+        body = close.group("body")
+        self.assertIn("needs: [upload_version, candidate_smoke]", body)
+        self.assertIn("if: ${{ always() }}", body)
+        self.assertIn("set-previews off", body)
+        self.assertNotIn("continue-on-error", body)
+
+    def test_set_preview_urls_keeps_workers_dev_and_checks_the_result(self) -> None:
+        account = "0123456789abcdef" * 2
+        state = {"enabled": True, "previews_enabled": True}
+        calls: list[tuple[str, str, bytes | None]] = []
+
+        def api(method: str, url: str, headers: dict, body: bytes | None) -> dict:
+            calls.append((method, url, body))
+            self.assertEqual(headers["Authorization"], "Bearer cf-token")
+            if method == "POST":
+                state.update(json.loads(body))
+            return {"success": True, "result": dict(state)}
+
+        promotion.set_preview_urls(False, account, "cf-token", "yahoo-finance-mcp", api=api)
+        self.assertEqual(state, {"enabled": True, "previews_enabled": False})
+        self.assertEqual([method for method, _, _ in calls], ["GET", "POST", "GET"])
+        self.assertTrue(all(url.endswith("/workers/scripts/yahoo-finance-mcp/subdomain") for _, url, _ in calls))
+
+        def ignored(_method: str, _url: str, _headers: dict, _body: bytes | None) -> dict:
+            return {"success": True, "result": {"enabled": True, "previews_enabled": True}}
+
+        with self.assertRaisesRegex(RuntimeError, "did not take effect"):
+            promotion.set_preview_urls(False, account, "cf-token", "yahoo-finance-mcp", api=ignored)
+        with self.assertRaisesRegex(ValueError, "CLOUDFLARE_API_TOKEN"):
+            promotion.set_preview_urls(False, account, "", "yahoo-finance-mcp", api=api)
+
     def test_version_upload_uses_only_supported_wrangler_flags(self) -> None:
         upload_step = self._step_body("Upload immutable candidate version")
         wrangler_command = upload_step.split("python ../scripts/worker_version_promotion.py", 1)[0]
@@ -129,7 +166,7 @@ class TestSmokeArchitecture(unittest.TestCase):
         config = WORKER_CONFIG.read_text(encoding="utf-8")
         entry = WORKER_ENTRY.read_text(encoding="utf-8")
         parsed_config = tomllib.loads(config)
-        self.assertIn("preview_urls = true", config)
+        self.assertIs(parsed_config["preview_urls"], False)
         self.assertIn("[version_metadata]", config)
         self.assertIn('binding = "CF_VERSION_METADATA"', config)
         self.assertEqual(parsed_config["version_metadata"]["binding"], "CF_VERSION_METADATA")
