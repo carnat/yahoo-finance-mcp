@@ -432,6 +432,9 @@ export function releaseObservation(release: Rec | null, metric: string, period: 
       if (NON_GAAP_RE.test(lead)) { rejected += 1; continue; }
       if (spec.unit === "money" && (PER_SHARE_RE.test(c[0].slice(c[1].length)) || /^\s*(?:per|a)\s+(?:diluted\s+|basic\s+)?(?:common\s+)?(?:share|ADS|ADR)\b/i.test(tail))) { rejected += 1; continue; }
       const word = c[8];
+      // An amount in millions is never a per-share figure: "increased net income and diluted earnings per share by
+      // $207 million and $0.03" (4.2.5).
+      if (word && spec.unit === "per_share") { rejected += 1; continue; }
       if (word) {
         scale = SCALE[word.toLowerCase()];
         scaleBasis = "AS_WRITTEN";

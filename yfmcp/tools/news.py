@@ -692,12 +692,45 @@ def _yahoo_diagnostic_status(diagnostics: dict, source: str, source_items: list[
     }
 
 
-def _sec_source_status(diagnostics: dict, sources_used: list[str], warning_msgs: list[str], sec_items: list[dict]) -> dict:
+def _official_source_of(item: dict) -> str | None:
+    """Which official source an item counts for in sourceStatus; None for the aggregators, whose collectors count their own."""
+    source_type = str(item.get("sourceType") or "")
+    if "sec" in source_type.lower():
+        return "sec"
+    if source_type in ("newswire", "company_ir_page"):
+        return source_type
+    return "company_ir" if source_type in ("company_ir", "press_release") else None
+
+
+def _cut_by_source(before: list[dict], after: list[dict], prior: dict[str, int] | None = None) -> dict[str, int]:
+    """Official-source items in `before` that a cap left out of `after`, added to the counts an earlier cap left (4.2.5)."""
+    counts = dict(prior or {})
+    for items, sign in ((before, 1), (after, -1)):
+        for item in items:
+            source = _official_source_of(item)
+            if source:
+                counts[source] = counts.get(source, 0) + sign
+    return counts
+
+
+def _collected_counts(cut_counts: dict[str, int], source: str, returned_count: int) -> tuple[int, dict]:
+    """The collected count of an official source, and the fields that report items left out, as Finnhub's row does.
+
+    Newer news can fill the capped answer, so the status and the counts are of what was collected (4.2.5: SEC read
+    EMPTY_RESULT for a window that held an 8-K).
+    """
+    truncated = max(0, cut_counts.get(source, 0))
+    count = returned_count + truncated
+    return count, ({"acceptedCount": count, "returnedCount": returned_count, "truncatedCount": truncated, "hasMoreAccepted": True} if truncated else {})
+
+
+def _sec_source_status(diagnostics: dict, sources_used: list[str], warning_msgs: list[str], sec_items: list[dict], cut_counts: dict[str, int]) -> dict:
     sec_diagnostic = diagnostics.get("sec") if isinstance(diagnostics.get("sec"), dict) else {}
     if str(sec_diagnostic.get("status") or "") == "NOT_ELIGIBLE":
         return {"status": "NOT_ELIGIBLE", "rawCount": 0, "filteredCount": 0, **sec_diagnostic}
     elif "sec" in sources_used:
-        return {"status": "OK" if sec_items else "EMPTY_RESULT", "rawCount": len(sec_items), "filteredCount": len(sec_items)}
+        count, cut = _collected_counts(cut_counts, "sec", len(sec_items))
+        return {"status": "OK" if count else "EMPTY_RESULT", "rawCount": count, "filteredCount": count, **cut}
     elif any("sec submissions" in m.lower() for m in warning_msgs):
         return {"status": "PROVIDER_ERROR", "rawCount": 0, "filteredCount": 0}
     else:
@@ -808,16 +841,18 @@ def _company_ir_source_status(
     sources_used: list[str],
     warning_msgs: list[str],
     company_ir_items: list[dict],
+    cut_counts: dict[str, int],
 ) -> dict:
     # Registry-only since 2.19.0 (Worker 2.10.0): the collector's diagnostics carry the registry state (NOT_REGISTERED
     # without an approved entry) and override the item-count status, as the Worker's spread does.
     company_ir_diagnostic = diagnostics.get("company_ir") if isinstance(diagnostics.get("company_ir"), dict) else {}
+    count, cut = _collected_counts(cut_counts, "company_ir", len(company_ir_items))
     company_ir_status = "EMPTY_RESULT"
     if "company_ir" in sources_used:
-        company_ir_status = "OK" if company_ir_items else "EMPTY_RESULT"
+        company_ir_status = "OK" if count else "EMPTY_RESULT"
     elif _yf_error_status(warning_msgs):
         company_ir_status = "PROVIDER_ERROR"
-    return {"status": company_ir_status, "rawCount": len(company_ir_items), "filteredCount": len(company_ir_items), **company_ir_diagnostic}
+    return {"status": company_ir_status, "rawCount": count, "filteredCount": count, **company_ir_diagnostic, **cut}
 
 
 def _company_ir_page_source_status(
@@ -826,11 +861,13 @@ def _company_ir_page_source_status(
     diagnostics: dict,
     sources_used: list[str],
     company_ir_page_items: list[dict],
+    cut_counts: dict[str, int],
 ) -> dict:
     page_warning = next((w for w in warnings if isinstance(w, dict) and str(w.get("code", "")).startswith("COMPANY_IR_PAGE_")), {})
+    count, cut = _collected_counts(cut_counts, "company_ir_page", len(company_ir_page_items))
     status = "EMPTY_RESULT"
     if "company_ir_page" in sources_used:
-        status = "APPROVED_SOURCE_OK" if company_ir_page_items else "EMPTY_RESULT"
+        status = "APPROVED_SOURCE_OK" if count else "EMPTY_RESULT"
     elif "COMPANY_IR_PAGE_CANDIDATE_AVAILABLE" in warning_codes:
         status = "CANDIDATE_AVAILABLE"
     elif "COMPANY_IR_PAGE_DISABLED" in warning_codes:
@@ -848,8 +885,8 @@ def _company_ir_page_source_status(
     fetched = status == "APPROVED_SOURCE_OK" or (status == "EMPTY_RESULT" and "company_ir_page" in sources_used)
     row = {
         "status": status,
-        "rawCount": len(company_ir_page_items),
-        "filteredCount": len(company_ir_page_items),
+        "rawCount": count,
+        "filteredCount": count,
         "registryVersion": registry_fields.get("registryVersion"),
         "registrySchemaVersion": registry_fields.get("registrySchemaVersion"),
         "canonicalUrl": registry_fields.get("canonicalUrl"),
@@ -860,12 +897,13 @@ def _company_ir_page_source_status(
     }
     if isinstance(page_warning.get("candidate"), dict):
         row["candidates"] = [page_warning["candidate"]]
-    return row
+    return {**row, **cut}
 
 
-def _newswire_source_status(sources_used: list[str], warning_msgs: list[str], newswire_items: list[dict]) -> dict:
+def _newswire_source_status(sources_used: list[str], warning_msgs: list[str], newswire_items: list[dict], cut_counts: dict[str, int]) -> dict:
     if "newswire" in sources_used:
-        return {"status": "OK" if newswire_items else "EMPTY_RESULT", "rawCount": len(newswire_items), "filteredCount": len(newswire_items)}
+        count, cut = _collected_counts(cut_counts, "newswire", len(newswire_items))
+        return {"status": "OK" if count else "EMPTY_RESULT", "rawCount": count, "filteredCount": count, **cut}
     elif any("globenewswire" in m.lower() for m in warning_msgs):
         return {"status": "PROVIDER_ERROR", "rawCount": 0, "filteredCount": 0}
     else:
@@ -880,6 +918,7 @@ def _compute_source_status(
     source_diagnostics: dict | None = None,
     budget_starved_sources: list[str] | None = None,
     disabled_sources: list[str] | None = None,
+    cut_counts: dict[str, int] | None = None,
 ) -> dict:
     """Build per-source status dict from collection results.
 
@@ -930,6 +969,8 @@ def _compute_source_status(
     finnhub_items = [it for it in items if str(it.get("source", "")) == "finnhub"]
     marketaux_items = [it for it in items if str(it.get("source", "")) == "marketaux"]
     diagnostics = source_diagnostics or {}
+    if cut_counts is None:
+        cut_counts = getattr(source_diagnostics, "cut_counts", None) or {}
 
     result: dict = {}
     identity_diagnostic = diagnostics.get("yahoo_finance_identity") if isinstance(diagnostics.get("yahoo_finance_identity"), dict) else None
@@ -937,7 +978,7 @@ def _compute_source_status(
         result["yahoo_finance_identity"] = dict(identity_diagnostic)
 
     if "sec" in sources:
-        result["sec"] = _sec_source_status(diagnostics, sources_used, warning_msgs, sec_items)
+        result["sec"] = _sec_source_status(diagnostics, sources_used, warning_msgs, sec_items, cut_counts)
 
     # Fine-grained Yahoo Finance sources
     if "yahoo_finance_news" in sources:
@@ -954,11 +995,11 @@ def _compute_source_status(
     if "marketaux" in sources:
         result["marketaux"] = _marketaux_source_status(diagnostics, marketaux_items)
     if "company_ir" in sources:
-        result["company_ir"] = _company_ir_source_status(diagnostics, sources_used, warning_msgs, company_ir_items)
+        result["company_ir"] = _company_ir_source_status(diagnostics, sources_used, warning_msgs, company_ir_items, cut_counts)
     if "company_ir_page" in sources:
-        result["company_ir_page"] = _company_ir_page_source_status(warnings, warning_codes, diagnostics, sources_used, company_ir_page_items)
+        result["company_ir_page"] = _company_ir_page_source_status(warnings, warning_codes, diagnostics, sources_used, company_ir_page_items, cut_counts)
     if "newswire" in sources:
-        result["newswire"] = _newswire_source_status(sources_used, warning_msgs, newswire_items)
+        result["newswire"] = _newswire_source_status(sources_used, warning_msgs, newswire_items, cut_counts)
     if budget_starved_sources is None:
         budget_starved_sources = list(getattr(source_diagnostics, "budget_starved", None) or [])
     if disabled_sources is None:
@@ -986,11 +1027,14 @@ class _SourceDiagnostics(dict):
 
     budget_starved: list[str]
     disabled_sources: list[str]
+    # Official-source items collected but dropped by the newest-first cap, per source (4.2.5).
+    cut_counts: dict[str, int]
 
     def __init__(self) -> None:
         super().__init__()
         self.budget_starved = []
         self.disabled_sources = []
+        self.cut_counts = {}
 
 
 def _compute_source_coverage(source_status: dict) -> str:
@@ -1316,8 +1360,10 @@ async def _collect_company_events(
 
     deduped = [_enrich_news_item_for_llm(item) for item in _dedupe_event_items(items, warnings)]
     # Event verification keeps every item and matches before capping (keep_all).
+    collected = deduped
     if not keep_all:
         deduped = deduped[:max_cap]
+    source_diagnostics.cut_counts = _cut_by_source(collected, deduped)
     seen_warning_keys: set[str] = set()
     unique_warnings: list[dict] = []
     for w in warnings:
@@ -1426,7 +1472,9 @@ async def search_company_news(
     safe_max = _coerce_max_results(max_results, 10)
     returned = _rank_news_items_by_relevance(filtered)[:safe_max]
     status = _build_collection_status(returned, sources_used, warnings)
-    source_status = _compute_source_status(sources_used, warnings, returned, effective_sources, source_diagnostics)
+    source_status = _compute_source_status(
+        sources_used, warnings, returned, effective_sources, source_diagnostics,
+        cut_counts=_cut_by_source(filtered, returned, getattr(source_diagnostics, "cut_counts", None)))
     coverage = _build_coverage(source_status, None, safe_max, len(returned))
     # The query ran over a capped pool: no match there is not "not found", and this tool has no cursor to retry the cut
     # items with, so it never advises RETRY_TRUNCATED_SOURCE (4.0.2, F92).
@@ -1638,6 +1686,7 @@ async def get_company_press_releases(
             *getattr(optional_diagnostics, "budget_starved", []),
         }),
         disabled_sources,
+        {**getattr(optional_diagnostics, "cut_counts", {}), **getattr(primary_diagnostics, "cut_counts", {})},
     )
     source_coverage = _compute_source_coverage(source_status)
     coverage_status = (
@@ -2242,9 +2291,12 @@ async def get_company_news(
             include_diagnostics=True,
         )
     )
-    items = _rank_news_items_by_relevance(items)[:safe_max]
+    pool = items
+    items = _rank_news_items_by_relevance(pool)[:safe_max]
     status = _build_collection_status(items, sources_used, warnings)
-    source_status = _compute_source_status(sources_used, warnings, items, effective_sources, source_diagnostics)
+    source_status = _compute_source_status(
+        sources_used, warnings, items, effective_sources, source_diagnostics,
+        cut_counts=_cut_by_source(pool, items, getattr(source_diagnostics, "cut_counts", None)))
     coverage = _build_coverage(source_status, None, safe_max, len(items))
     # F15: the top-level field follows coverage.state, which includes the truncation rule (decisions 10 and 18).
     source_coverage = coverage["state"]

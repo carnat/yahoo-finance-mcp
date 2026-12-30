@@ -549,6 +549,8 @@ async def get_uk_company_filings(
     if number and not _re.fullmatch(r"[A-Z0-9]{8}", number):
         return json.dumps({"error": True, "code": "INPUT_VALIDATION_ERROR", "message": "company_number must be an 8-character Companies House number, e.g. 01234567 or SC123456."})
     matched_by = "company_number"
+    # Outside London the issuer is usually not a UK company, and a small UK company can carry its name.
+    non_uk_listing = False
     company: dict | None = None
     try:
         if not number:
@@ -560,14 +562,15 @@ async def get_uk_company_filings(
                 except Exception:  # noqa: BLE001 - a failed read is not an unresolvable name
                     return json.dumps({"error": True, "code": "PROVIDER_ERROR", "message": "Yahoo issuer name could not be read; retry.", "retryable": True})
                 matched_by = "ticker_issuer_name"
-                if not _re.search(r"\.(?:L|IL)$", ticker, _re.IGNORECASE):
+                non_uk_listing = not _re.search(r"\.(?:L|IL)$", ticker, _re.IGNORECASE)
+                if non_uk_listing:
                     warnings.append({"code": "NON_UK_LISTING", "message": f"{ticker} is not a London listing; the match is by issuer name only.", "severity": "info"})
             if not name:
                 return json.dumps({"error": True, "code": "INPUT_VALIDATION_ERROR", "message": "Provide company_number, company_name, or a ticker whose issuer name can be resolved."})
             status, body = await _companies_house_get(f"/search/companies?q={_urlparse.quote(name, safe='')}&items_per_page=20", key)
             if body is None:
                 return _companies_house_error(status, "company search")
-            match = _cs.pick_companies_house_match(name, body)
+            match = _cs.pick_companies_house_match(name, body, non_uk_listing)
             if match is None:
                 items = body.get("items") if isinstance(body.get("items"), list) else []
                 return json.dumps({
