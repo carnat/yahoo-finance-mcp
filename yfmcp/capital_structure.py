@@ -1821,6 +1821,9 @@ _REVENUE_TERM_RE = re.compile(r"\b(?:distributors?|customers?|revenues?|variable
 # instrument the bridge already reads.
 _INSTRUMENT_TERM_RE = re.compile(r"\b(?:warrants?|convertible (?:senior )?notes?|conversion (?:rate|price)|exercise price|debentures?)\b", _F)
 _AWARD_OR_NOTE_RE = re.compile(r"\b(?:restricted stock|RSUs?|PSUs?|awards?|stock options?|employees?|compensation|ESPP|dividend reinvestment|convertible|notes|debentures?|warrants?)\b", _F)
+# How a holder values its investments ("The fair values of convertible preferred stocks, simple agreement for future equity,
+# mutual funds and ... equity investments are determined by ..."): the filer's assets, not claims on its shares (4.2.6, TSM).
+_INVESTMENT_VALUATION_RE = re.compile(r"\bfair values? of\b[^.]*\binvestments?\b[^.]*\b(?:determined|measured|estimated|valued)\b", _F)
 _PRESENT_OR_FUTURE_RE = re.compile(r"\b(?:is|are|may|will|would|can|could|remain|remains)\b", _F)
 _EQUITY_TERM_RE = re.compile(r"\b(?:shares?|stock|equity|securities purchase agreement|purchase agreement|investors?|stockholders?|shareholders?)\b", _F)
 _EXTINGUISHED_RE = re.compile(r"\bwere (?:all )?converted\b|\bno shares of\b[^.]{0,120}\b(?:are|were|remain)\b[^.]{0,30}\boutstanding\b|\b(?:was|were) redeemed in full\b|\b(?:expired|terminated) (?:unexercised|without)\b", _F)
@@ -1851,6 +1854,8 @@ def share_claim_signals(matches: list[TextMatch]) -> list[dict]:
             if kind == "PRICE_PROTECTION" and _REVENUE_TERM_RE.search(sentence):
                 continue
             if kind == "ANTI_DILUTION_RIGHT" and _INSTRUMENT_TERM_RE.search(sentence):
+                continue
+            if kind in ("SAFE", "CONVERTIBLE_PREFERRED") and _INVESTMENT_VALUATION_RE.search(sentence):
                 continue
             # Awards, notes and dividends settled in shares belong elsewhere; a claim is present or future, not past.
             if kind in ("SHARE_SETTLED_OBLIGATION", "EXCHANGEABLE_INTERESTS", "SHARE_ISSUANCE_COMMITMENT") and (

@@ -3190,6 +3190,22 @@ F-024, F-026, F-029). Both runtimes change alike.
 - **Tests:** 21 new parity cases in `scripts/parity/cases_audit_2251.py`.
 - **Rollback:** redeploy 2.25.0.
 
+## One Row Per Period, and the Currency a Fact Is Tagged In (4.2.6)
+
+- **Why:** the live 4.2.1 test of 2026-12-29. MSFT's monthly prices ended with two December rows, ASML was said to tag no
+  revenue though its 20-F tags EUR 32,667.3 million, and TSM's dilution bridge listed a SAFE that TSMC holds as an
+  investment as a claim on its own shares. Release type: patch. No output field, enum value or warning code is added.
+- **`get_historical_prices` in the Worker, 5d, 1wk, 1mo and 3mo:** Yahoo ends the series with today's session as a row of its
+  own. It is merged into the period's bar (first open, highest high, lowest low, last close, summed volume), as yfinance
+  already does for the Python server. Two bars a week or month apart stay two rows, and daily and intraday rows are as
+  before. The week is compared by its Monday, so a week that spans New Year is one week.
+- **SEC fact tools:** a concept tagged only in another currency is named with that currency in the "no facts" message, with
+  the same code and status; the message no longer says that the fact does not exist. Both runtimes change alike.
+- **`extract_dilution_bridge`:** a sentence on how the fair value of investments is determined is not a SAFE or a convertible
+  preferred claim. Both runtimes change alike.
+- **Tests:** `scripts/parity/cases_prices_426.py`.
+- **Rollback:** redeploy 4.2.5.
+
 ## An Official Source That Was Read Is Not Empty (4.2.5)
 
 - **Why:** the live 4.2.1 test of 2026-12-29. NVDA's timeline said SEC was EMPTY_RESULT for a week that held an 8-K, AAPL's

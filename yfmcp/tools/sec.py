@@ -1023,6 +1023,16 @@ async def _fd_fetch_concepts(st: _FilingDataState) -> list[dict]:
     return fetched_concepts
 
 
+def _fd_other_currency_note(taxonomies: object, concepts: list[str]) -> str:
+    """The currencies a filer tags these us-gaap concepts in when none is USD (ASML: EUR), as a clause for the "no facts"
+    message; empty when a USD fact exists or the concepts are not tagged at all (4.2.6)."""
+    gaap = taxonomies.get("us-gaap") if isinstance(taxonomies, dict) else None
+    units = sorted({u for c in concepts for u in (((gaap or {}).get(c) or {}).get("units") or {}) if _re.fullmatch(r"[A-Z]{3}", u)})
+    if not units or "USD" in units:
+        return ""
+    return f" in USD, the only currency this action reads; it is tagged in {', '.join(units)}, which reconcile_metric_sources reads"
+
+
 async def _fd_missing_fact_result(st: _FilingDataState, filtered: list, concept_used: str, pinned_accession: str | None) -> str | None:
     """The result for a read that found no usable XBRL fact, or None to carry on (a geographic read falls through)."""
     ticker, fact_type, filing_type, candidate_names, companyfacts_read, companyfacts_url, failed_reads = st.ticker, st.fact_type, st.filing_type, st.candidate_names, st.companyfacts_read, st.companyfacts_url, st.failed_reads
@@ -1049,7 +1059,7 @@ async def _fd_missing_fact_result(st: _FilingDataState, filtered: list, concept_
         return await _fd_unavailable_structured_fact(
             st,
             "NO_FACT_FOR_ACCESSION",
-            f"SEC companyconcept has no {' / '.join(candidate_names)} fact in accession {pinned_accession} ({filing_type}).",
+            f"SEC companyconcept has no {' / '.join(candidate_names)} fact in accession {pinned_accession} ({filing_type}){_fd_other_currency_note(taxonomies, candidate_names)}.",
             concept_used,
             pinned_accession,
         )
@@ -1076,7 +1086,7 @@ async def _fd_missing_fact_result(st: _FilingDataState, filtered: list, concept_
             return await _fd_unavailable_structured_fact(
                 st,
                 "NO_COMPANYCONCEPT_FACT_FOR_FORM",
-                f"SEC companyconcept has no {concept_used} facts for filing type {filing_type}.",
+                f"SEC companyconcept has no {concept_used} facts for filing type {filing_type}{_fd_other_currency_note(taxonomies, candidate_names)}.",
                 concept_used,
             )
         # For geographic_revenue, fall through to HTML fallback below (picked remains None)
